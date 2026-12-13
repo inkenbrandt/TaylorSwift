@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+### Fixed
+
+- `results_to_dataframe()` now passes `infer_schema_length=None` to Polars so
+  sparse QC flags that are null in the first 100 intervals no longer raise a
+  `ComputeError`.
+
 ## Unreleased
 
 - Consolidate detrending and MAD kernels, rolling-window statistics, lateral

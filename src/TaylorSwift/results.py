@@ -302,7 +302,7 @@ def results_to_dataframe(
     schema.update({name: pl.Float64 for name in _SCALAR_FIELDS})
     if not rows:
         return pl.DataFrame(schema=schema)
-    return pl.DataFrame(rows, schema_overrides=schema)
+    return pl.DataFrame(rows, schema_overrides=schema, infer_schema_length=None)
 
 
 def spectra_to_dataframe(results: Sequence[SpectralResult]) -> pl.DataFrame:

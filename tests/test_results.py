@@ -110,6 +110,17 @@ class TestResultsToDataframe:
         assert df["u_mean"].dtype == pl.Float64
         assert np.isnan(df["u_mean"][0])
 
+    def test_sparse_qc_flag_after_100_rows(self):
+        results = [_make_result(i) for i in range(110)]
+        results[105].qc_flags["too_many_nans"] = False
+        results[105].qc_flags["wpl_missing_prerequisites"] = "H_corrected"
+        df = results_to_dataframe(results)
+        assert len(df) == 110
+        assert df["too_many_nans"].dtype == pl.Boolean
+        assert df["too_many_nans"][0] is None
+        assert df["too_many_nans"][105] is False
+        assert df["wpl_missing_prerequisites"][105] == "H_corrected"
+
 
 class TestSpectraToDataframe:
     def test_long_format_row_count(self):
