@@ -51,19 +51,29 @@ A 13-element `pandas.Series`:
 
 | Field | Meaning | Units |
 | --- | --- | --- |
-| `Ta` | Air temperature | K |
-| `Td` | Dewpoint temperature | K |
-| `D` | Vapour pressure deficit | kPa |
+| `Ta` | Air temperature | °C |
+| `Td` | Dewpoint temperature | °C |
+| `D` | Vapour pressure deficit | Pa |
 | `Ustr` | Friction velocity $u_*$ | m s⁻¹ |
 | `zeta` | Stability parameter $z/L$ | — |
 | `H` | Sensible heat flux | W m⁻² |
 | `StDevUz` | Standard deviation of vertical wind | m s⁻¹ |
 | `StDevTa` | Standard deviation of air temperature | K |
 | `direction` | Wind direction | ° |
-| `exchange` | Exchange coefficient | — |
+| `exchange` | Exchange coefficient | W m⁻² |
 | `lambdaE` | Latent heat flux | W m⁻² |
-| `ET` | Evapotranspiration | mm |
+| `ET` | Total evapotranspiration over the input block | mm |
 | `Uxy` | Horizontal wind speed | m s⁻¹ |
+
+`ET` is a depth, not a rate: it accumulates over the time spanned by the block's
+timestamps, or over 30 minutes if no timestamps are found. For a rate in mm/hr
+that does not depend on block length, convert `lambdaE` directly:
+
+```python
+from TaylorSwift import thermo
+
+et_mm_hr = thermo.latent_heat_to_et(fluxes["lambdaE"], fluxes["Ta"])
+```
 
 ## Input columns
 

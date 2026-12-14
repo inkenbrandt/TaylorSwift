@@ -86,3 +86,20 @@ def test_constants_and_thermodynamic_defaults_remain_compatible():
     assert thermo.convert_KtoC(273.15) == 0
     assert thermo.calc_E(1, 300) == 461.51 * 300
     assert thermo.calc_pV(461.51 * 300, 300) == 1
+
+
+def test_latent_heat_to_et_returns_mm_per_hour():
+    # lambda(20 C) = 2500800 - 2366.8 * 20 = 2453464 J/kg
+    assert thermo.latent_heat_to_et(100.0, 20.0) == pytest.approx(
+        100.0 * 3600.0 / 2453464.0
+    )
+    np.testing.assert_allclose(
+        thermo.latent_heat_to_et(np.array([-50.0, 0.0, 400.0]), np.array([0.0, 10.0, 30.0])),
+        [-50.0 * 3600.0 / 2500800.0, 0.0, 400.0 * 3600.0 / 2429796.0],
+        rtol=1e-9,
+    )
+
+
+def test_latent_heat_to_et_matches_block_total():
+    half_hour_mm = 250.0 * thermo.get_watts_to_h2o_conversion_factor(25.0, 0.5 / 24.0)
+    assert thermo.latent_heat_to_et(250.0, 25.0) == pytest.approx(2.0 * half_hour_mm)
