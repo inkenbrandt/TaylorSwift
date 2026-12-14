@@ -26,10 +26,17 @@ import polars as pl
 from ._signal_utils import detrend_linear
 from .config import SiteConfig
 from .constants import G0, K_VON_KARMAN, T_ZERO_C
-from .cospectra import _scale_one_sided, log_bin
+from .cospectra import (
+    _apply_log_bin,
+    _prepare_log_bin,
+    _scale_one_sided,
+)
+from .cospectra import log_bin as log_bin
 from .results import SpectralResult
 from .rotations import rotate_wind
 from .screening import ScreeningConfig, vickers_mahrt_screen
+
+_DEFAULT_LOG_BIN = log_bin
 
 
 # ---------------------------------------------------------------------------
@@ -140,28 +147,29 @@ def process_interval(
 
     channels = ("u", "v", "w", "T", "co2", "h2o")
     valid_channels = {}
+    n_samples = u_r.size
     for key, arr in zip(channels, arrs, strict=True):
         finite = np.isfinite(arr)
-        fraction = float(finite.mean())
-        missing = ~finite
-        edges = np.diff(np.r_[False, missing, False].astype(int))
-        starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
-        status = "ok"
-        if fraction < config.min_finite_fraction[key] or finite.sum() < 2:
-            status = "insufficient_finite_data"
-        elif np.any((ends - starts) / fs > config.max_gap_seconds):
-            status = "gap_too_long"
-        elif (
-            missing.any()
-            and (missing[0] or missing[-1])
-            and config.endpoint_policy == "reject"
-        ):
-            status = "endpoint_gap"
-        elif missing.any():
-            arr[missing] = np.interp(
-                np.flatnonzero(missing), np.flatnonzero(finite), arr[finite]
-            )
-            status = "interpolated"
+        n_finite = int(np.count_nonzero(finite))
+        fraction = n_finite / n_samples
+        if n_finite == n_samples:
+            status = "ok"
+        else:
+            missing = ~finite
+            edges = np.diff(np.r_[False, missing, False].astype(np.int8))
+            starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+            status = "ok"
+            if fraction < config.min_finite_fraction[key] or n_finite < 2:
+                status = "insufficient_finite_data"
+            elif np.any((ends - starts) / fs > config.max_gap_seconds):
+                status = "gap_too_long"
+            elif (missing[0] or missing[-1]) and config.endpoint_policy == "reject":
+                status = "endpoint_gap"
+            else:
+                arr[missing] = np.interp(
+                    np.flatnonzero(missing), np.flatnonzero(finite), arr[finite]
+                )
+                status = "interpolated"
         valid_channels[key] = status in ("ok", "interpolated")
         res.qc_flags[f"{key}_status"] = status
         res.qc_flags[f"{key}_finite_fraction"] = fraction
@@ -183,36 +191,56 @@ def process_interval(
     # --- Double rotation ---------------------------------------------------
     u, v, w, wind_dir = rotate_wind(u_r, v_r, w_r)
     res.wind_dir = wind_dir
-    res.u_mean = float(np.nanmean(u))
 
     # --- Batch detrend all 6 signals in one matrix operation ---------------
-    # After gap-filling the data is essentially NaN-free; fall back to the
-    # scalar _detrend_linear only if residual NaNs remain.
+    # After gap-filling / zero-filling all 6 channels are finite; fall back to
+    # the scalar _detrend_linear only if residual non-finite values remain.
     N = len(u)
     t_idx = np.arange(N, dtype=np.float64)
-    t_c = t_idx - t_idx.mean()
+    t_mean = 0.5 * (N - 1)
+    t_c = t_idx - t_mean
     t_var = float(np.dot(t_c, t_c))
 
-    signals = np.array([u, v, w, Ts, c, q])  # shape (6, N)
-    if np.any(~np.isfinite(signals)):
-        # Rare fall-back: NaN-safe scalar detrend
-        u_p, v_p, w_p, T_p, c_p, q_p = [_detrend_linear(s) for s in signals]
-    else:
+    signals = np.empty((6, N), dtype=np.float64)
+    signals[0] = u
+    signals[1] = v
+    signals[2] = w
+    signals[3] = Ts
+    signals[4] = c
+    signals[5] = q
+
+    all_finite = bool(np.isfinite(signals).all())
+    if all_finite:
+        sig_means = signals.mean(axis=1)
+        res.u_mean = float(sig_means[0])
+        res.T_mean = float(sig_means[3])
+
         slopes = (signals @ t_c) / t_var  # (6,) — one dot-product each
-        intercepts = signals.mean(axis=1) - slopes * t_idx.mean()
-        detrended = signals - (slopes[:, None] * t_idx + intercepts[:, None])
+        intercepts = sig_means - slopes * t_mean
+        detrended = signals
+        detrended -= slopes[:, None] * t_idx + intercepts[:, None]
+
+        # Single BLAS dgemv computes all 6 covariances with w_p at once.
+        w_p = detrended[2]
+        covs = (detrended @ w_p) / N
+        res.cov_wu = float(covs[0])
+        cov_wv = float(covs[1])
+        res.cov_wT = float(covs[3])
+        res.cov_wCO2 = float(covs[4])
+        res.cov_wH2O = float(covs[5])
+    else:
+        res.u_mean = float(np.nanmean(u))
+        res.T_mean = float(np.nanmean(Ts))
+        detrended = np.array([_detrend_linear(s) for s in signals])
         u_p, v_p, w_p, T_p, c_p, q_p = detrended
+        res.cov_wT = float(np.nanmean(w_p * T_p))
+        res.cov_wu = float(np.nanmean(w_p * u_p))
+        cov_wv = float(np.nanmean(w_p * v_p))
+        res.cov_wCO2 = float(np.nanmean(w_p * c_p))
+        res.cov_wH2O = float(np.nanmean(w_p * q_p))
 
-    # --- Turbulence statistics ---------------------------------------------
-    res.T_mean = float(np.nanmean(Ts))
     T_K = res.T_mean + T_ZERO_C  # approximate potential temperature
-
-    res.cov_wT = float(np.nanmean(w_p * T_p))
-    res.cov_wu = float(np.nanmean(w_p * u_p))
-    res.cov_wCO2 = float(np.nanmean(w_p * c_p))
-    res.cov_wH2O = float(np.nanmean(w_p * q_p))
-
-    res.ustar = float((res.cov_wu**2 + np.nanmean(w_p * v_p) ** 2) ** 0.25)
+    res.ustar = float((res.cov_wu**2 + cov_wv**2) ** 0.25)
 
     if abs(res.cov_wT) > 1e-10 and res.ustar > 0.01:
         res.L = -(res.ustar**3 * T_K) / (K_VON_KARMAN * G0 * res.cov_wT)
@@ -223,24 +251,23 @@ def process_interval(
     res.H = 1200.0 * res.cov_wT
 
     # --- Compute all 6 FFTs in one batched call ----------------------------
-    # Build the Hamming window once; reuse for every cross-spectrum.
+    # Window detrended in-place (the detrended time series are no longer needed).
     window = np.hamming(N)
     S2 = float(np.dot(window, window))
     norm = 1.0 / (fs * S2)
 
+    detrended *= window
     # shape (6, N//2+1) — one rfft per signal, zero extra copies
-    W_f, U_f, V_f, T_f, C_f, Q_f = np.fft.rfft(
-        np.array([w_p, u_p, v_p, T_p, c_p, q_p]) * window, axis=1
-    )
+    U_f, V_f, W_f, T_f, C_f, Q_f = np.fft.rfft(detrended, axis=1)
 
     freq_all = np.fft.rfftfreq(N, d=1.0 / fs)
     freq = freq_all[1:]  # positive frequencies, no DC
 
     def _csd(X, Y):
-        """One-sided cospectral density from pre-computed FFTs."""
-        Sxy = X * np.conj(Y) * norm
+        """One-sided cospectral density from pre-computed FFTs (real-only)."""
+        Sxy = (X.real * Y.real + X.imag * Y.imag) * norm
         _scale_one_sided(Sxy, N)
-        return np.real(Sxy)[1:]  # drop DC component
+        return Sxy[1:]  # drop DC component
 
     # All cross-spectra from the same 6 FFT arrays — no redundant transforms
     cosp_wT_raw = _csd(W_f, T_f)
@@ -252,15 +279,26 @@ def process_interval(
     spec_w_raw = _csd(W_f, W_f)
     spec_T_raw = _csd(T_f, T_f)
 
-    # --- Log-bin -----------------------------------------------------------
-    freq_bin, cosp_wT = log_bin(freq, cosp_wT_raw, bins_per_decade)
-    _, cosp_wu = log_bin(freq, cosp_wu_raw, bins_per_decade)
-    _, cosp_wCO2 = log_bin(freq, cosp_wCO2_raw, bins_per_decade)
-    _, cosp_wH2O = log_bin(freq, cosp_wH2O_raw, bins_per_decade)
-    _, spec_u = log_bin(freq, spec_u_raw, bins_per_decade)
-    _, spec_v = log_bin(freq, spec_v_raw, bins_per_decade)
-    _, spec_w = log_bin(freq, spec_w_raw, bins_per_decade)
-    _, spec_T = log_bin(freq, spec_T_raw, bins_per_decade)
+    # --- Log-bin (compute frequency bin plan once, reuse across all 12) ----
+    use_fast_bin = log_bin is _DEFAULT_LOG_BIN
+    if use_fast_bin:
+        plan = _prepare_log_bin(freq, bins_per_decade)
+
+        def _bin(arr):
+            return _apply_log_bin(plan, arr, all_finite=all_finite)
+    else:
+
+        def _bin(arr):
+            return log_bin(freq, arr, bins_per_decade)
+
+    freq_bin, cosp_wT = _bin(cosp_wT_raw)
+    _, cosp_wu = _bin(cosp_wu_raw)
+    _, cosp_wCO2 = _bin(cosp_wCO2_raw)
+    _, cosp_wH2O = _bin(cosp_wH2O_raw)
+    _, spec_u = _bin(spec_u_raw)
+    _, spec_v = _bin(spec_v_raw)
+    _, spec_w = _bin(spec_w_raw)
+    _, spec_T = _bin(spec_T_raw)
 
     res.freq = freq_bin
     res.freq_nd = freq_bin * z / res.u_mean if res.u_mean > 0.5 else freq_bin * np.nan
@@ -285,12 +323,12 @@ def process_interval(
     res.ncosp_wH2O = _safe_norm(res.cosp_wH2O, res.cov_wH2O)
 
     # --- Ogives (cumulative cospectrum, high → low) -------------------------
-    # Reuse the raw cospectra already computed above — no extra FFT calls.
+    # Reuse the raw cospectra and bin plan already computed above.
     d_freq = float(freq[1] - freq[0]) if len(freq) > 1 else 1.0
 
     def _ogive(cosp_raw):
         cum = np.cumsum(cosp_raw[::-1] * d_freq)[::-1]
-        _, ogive_bin = log_bin(freq, cum, bins_per_decade)
+        _, ogive_bin = _bin(cum)
         return ogive_bin
 
     res.ogive_wT = _ogive(cosp_wT_raw)
@@ -456,19 +494,30 @@ def process_file(
     edges_np = np.array(edges, dtype="datetime64[us]").astype(ts.dtype)
     bounds = np.searchsorted(ts, edges_np, side="left")
 
-    for i in range(len(edges) - 1):
-        sub = df[int(bounds[i]) : int(bounds[i + 1])]
+    # Pre-extract column arrays once so each interval is a zero-copy NumPy slice
+    # instead of slicing the Polars DataFrame and calling .to_numpy() 6x per window.
+    u_all = df["Ux"].to_numpy()
+    v_all = df["Uy"].to_numpy()
+    w_all = df["Uz"].to_numpy()
+    T_all = df["T_SONIC"].to_numpy()
+    c_all = df["CO2_density"].to_numpy()
+    q_all = df["H2O_density"].to_numpy()
+    min_rows = max(4, 0.9 * n_expected)
 
-        if len(sub) < max(4, 0.9 * n_expected):
+    for i in range(len(edges) - 1):
+        s_idx = int(bounds[i])
+        e_idx = int(bounds[i + 1])
+
+        if (e_idx - s_idx) < min_rows:
             continue  # skip intervals with > 10 % missing records
 
         res = process_interval(
-            u_raw=sub["Ux"].to_numpy(),
-            v_raw=sub["Uy"].to_numpy(),
-            w_raw=sub["Uz"].to_numpy(),
-            T_sonic=sub["T_SONIC"].to_numpy(),
-            co2=sub["CO2_density"].to_numpy(),
-            h2o=sub["H2O_density"].to_numpy(),
+            u_raw=u_all[s_idx:e_idx],
+            v_raw=v_all[s_idx:e_idx],
+            w_raw=w_all[s_idx:e_idx],
+            T_sonic=T_all[s_idx:e_idx],
+            co2=c_all[s_idx:e_idx],
+            h2o=q_all[s_idx:e_idx],
             config=config,
             timestamp_start=edges[i],
             timestamp_end=edges[i + 1],

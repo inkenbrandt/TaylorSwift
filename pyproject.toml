@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "taylorswift-spectra"
-version = "0.2.3"
+version = "0.2.4"
 description = "FFT-based (co)spectral analysis for eddy covariance time series"
 readme = "README.md"
 license = "MIT"

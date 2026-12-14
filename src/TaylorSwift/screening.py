@@ -169,7 +169,10 @@ class ScreeningConfig:
 # Low-level helpers
 # ---------------------------------------------------------------------------
 def _centered_rolling_stats(
-    x: np.ndarray, window: int
+    x: np.ndarray,
+    window: int,
+    *,
+    all_finite: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     NaN-aware centred rolling mean and (population) standard deviation.
@@ -179,16 +182,87 @@ def _centered_rolling_stats(
     holds fewer than two finite samples return NaN std.
     """
     n = len(x)
-    w = int(np.clip(window, 1, n)) if n else 1
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy()
+
+    w = int(np.clip(window, 1, n))
     half = w // 2
+    full_w = 2 * half + 1  # window [i - half, i + half + 1)
 
-    m = np.isfinite(x)
+    m: np.ndarray | None
+    if all_finite is None:
+        m = np.isfinite(x)
+        all_finite = bool(m.all())
+    else:
+        m = None if all_finite else np.isfinite(x)
+
+    if all_finite:
+        # Shift by first value to avoid catastrophic cancellation in s2 - mean^2
+        # when the signal has a large mean relative to its variance.
+        shift = float(x[0])
+        xs = x - shift
+        cs = np.empty(n + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(xs, out=cs[1:])
+
+        cs2 = np.empty(n + 1, dtype=np.float64)
+        cs2[0] = 0.0
+        np.cumsum(xs * xs, out=cs2[1:])
+
+        if full_w >= n:
+            idx = np.arange(n)
+            lo = np.maximum(idx - half, 0)
+            hi = np.minimum(idx + half + 1, n)
+            count = (hi - lo).astype(np.float64)
+            s = cs[hi] - cs[lo]
+            s2 = cs2[hi] - cs2[lo]
+        else:
+            # Contiguous slice subtraction avoids indirect gather on the bulk.
+            s = np.empty(n, dtype=np.float64)
+            s2 = np.empty(n, dtype=np.float64)
+            count = np.empty(n, dtype=np.float64)
+
+            # Left boundary: i in [0, half), lo = 0, hi = i + half + 1
+            s[:half] = cs[half + 1 : full_w]
+            s2[:half] = cs2[half + 1 : full_w]
+            count[:half] = np.arange(half + 1, full_w, dtype=np.float64)
+
+            # Interior: i in [half, n - half), lo = i - half, hi = i + half + 1
+            end_int = n - half
+            s[half:end_int] = cs[full_w : n + 1] - cs[: n - full_w + 1]
+            s2[half:end_int] = cs2[full_w : n + 1] - cs2[: n - full_w + 1]
+            count[half:end_int] = float(full_w)
+
+            # Right boundary: i in [n - half, n), lo = i - half, hi = n
+            if half > 0:
+                s[end_int:] = cs[n] - cs[n - full_w + 1 : n - half]
+                s2[end_int:] = cs2[n] - cs2[n - full_w + 1 : n - half]
+                count[end_int:] = np.arange(full_w - 1, half, -1, dtype=np.float64)
+
+        mean_s = s / count
+        var = s2 / count - mean_s * mean_s
+        if half == 0:
+            # w == 1 -> count == 1 everywhere
+            return mean_s + shift, np.full(n, np.nan, dtype=np.float64)
+        np.maximum(var, 0.0, out=var)
+        np.sqrt(var, out=var)
+        return mean_s + shift, var
+
+    assert m is not None
     x0 = np.where(m, x, 0.0)
-
     # Prefix sums with a leading zero → window [lo, hi) sum is cs[hi] - cs[lo].
-    cs = np.concatenate(([0.0], np.cumsum(x0)))
-    cs2 = np.concatenate(([0.0], np.cumsum(x0 * x0)))
-    cc = np.concatenate(([0.0], np.cumsum(m.astype(np.float64))))
+    cs = np.empty(n + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(x0, out=cs[1:])
+
+    cs2 = np.empty(n + 1, dtype=np.float64)
+    cs2[0] = 0.0
+    np.cumsum(x0 * x0, out=cs2[1:])
+
+    cc = np.empty(n + 1, dtype=np.float64)
+    cc[0] = 0.0
+    np.cumsum(m, dtype=np.float64, out=cc[1:])
 
     idx = np.arange(n)
     lo = np.maximum(idx - half, 0)
@@ -234,17 +308,65 @@ def _interp_replace(x: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 def _run_lengths(labels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return (value, length) of each maximal run of equal values in ``labels``."""
-    if len(labels) == 0:
+    n = len(labels)
+    if n == 0:
         return np.array([], dtype=labels.dtype), np.array([], dtype=int)
-    change = np.flatnonzero(np.diff(labels)) + 1
-    starts = np.concatenate(([0], change))
-    ends = np.concatenate((change, [len(labels)]))
+    change = np.flatnonzero(labels[1:] != labels[:-1]) + 1
+    starts = np.empty(len(change) + 1, dtype=np.intp)
+    starts[0] = 0
+    starts[1:] = change
+    ends = np.empty(len(change) + 1, dtype=np.intp)
+    ends[:-1] = change
+    ends[-1] = n
     return labels[starts], ends - starts
 
 
 # ---------------------------------------------------------------------------
 # Individual tests
 # ---------------------------------------------------------------------------
+def _spike_test_impl(
+    x: np.ndarray,
+    cfg: ScreeningConfig,
+    finite_mask: np.ndarray,
+    n_finite: int,
+) -> tuple[int, float, np.ndarray]:
+    n = len(x)
+    total = np.zeros(n, dtype=bool)
+    if n_finite < 3:
+        return 0, 0.0, total
+
+    work = x
+    work_all_finite = n_finite == n
+    copied = False
+    threshold = cfg.spike_threshold
+    for _ in range(max(1, cfg.spike_max_passes)):
+        mean, std = _centered_rolling_stats(
+            work, cfg.spike_window, all_finite=work_all_finite
+        )
+        with np.errstate(invalid="ignore"):
+            dev = np.abs(work - mean)
+            flagged = (std > 0) & (dev > threshold * std)
+        flagged = _limit_run_length(flagged, cfg.spike_max_consecutive)
+
+        new = flagged & ~total
+        if not new.any():
+            break
+        total |= flagged
+        if not copied:
+            work = _interp_replace(work, total)
+            copied = True
+        else:
+            work = _interp_replace(work, total)
+        # After interpolation (when >=2 finite points exist), work is all finite
+        # unless <2 good points remained.
+        work_all_finite = bool(np.isfinite(work).all())
+        threshold += cfg.spike_threshold_increment
+
+    n_spikes = int(total.sum())
+    fraction = n_spikes / n_finite if n_finite else 0.0
+    return n_spikes, fraction, total
+
+
 def spike_test(
     x: np.ndarray, config: ScreeningConfig | None = None
 ) -> tuple[int, float, np.ndarray]:
@@ -276,32 +398,64 @@ def spike_test(
     """
     cfg = config or ScreeningConfig()
     x = np.asarray(x, dtype=np.float64)
+    finite_mask = np.isfinite(x)
+    return _spike_test_impl(x, cfg, finite_mask, int(finite_mask.sum()))
+
+
+def _amplitude_resolution_impl(
+    x: np.ndarray,
+    cfg: ScreeningConfig,
+    finite_mask: np.ndarray,
+    n_finite: int,
+) -> tuple[bool, float]:
     n = len(x)
-    total = np.zeros(n, dtype=bool)
-    n_finite = int(np.isfinite(x).sum())
-    if n_finite < 3:
-        return 0, 0.0, total
+    n_bins = cfg.ampres_bins
+    if n_finite < n_bins:
+        return False, 0.0
 
-    work = x.copy()
-    threshold = cfg.spike_threshold
-    for _ in range(max(1, cfg.spike_max_passes)):
-        mean, std = _centered_rolling_stats(work, cfg.spike_window)
-        with np.errstate(invalid="ignore"):
-            dev = np.abs(work - mean)
-            flagged = (std > 0) & (dev > threshold * std)
-        flagged = np.nan_to_num(flagged, nan=False).astype(bool)
-        flagged = _limit_run_length(flagged, cfg.spike_max_consecutive)
+    w = int(np.clip(cfg.ampres_window, n_bins, n))
+    step = max(1, w // 2)
+    all_finite = n_finite == n
 
-        new = flagged & ~total
-        if not new.any():
-            break
-        total |= flagged
-        work = _interp_replace(work, total)
-        threshold += cfg.spike_threshold_increment
+    if all_finite:
+        # Vectorised fast path across all strided windows at once.
+        windows = np.lib.stride_tricks.sliding_window_view(x, w)[::step]
+        n_win = windows.shape[0]
+        lo = windows.min(axis=1)
+        hi = windows.max(axis=1)
+        span = hi - lo
+        flat = span <= 0.0
+        if np.any(flat):
+            return True, 1.0
+        # Map every window's samples into [0, n_bins - 1] and offset each row by
+        # row_index * n_bins so a single np.bincount computes all histograms.
+        scales = n_bins / span
+        idx = ((windows - lo[:, None]) * scales[:, None]).astype(np.intp)
+        np.clip(idx, 0, n_bins - 1, out=idx)
+        offsets = np.arange(n_win, dtype=np.intp)[:, None] * n_bins
+        counts = np.bincount((idx + offsets).ravel(), minlength=n_win * n_bins)
+        counts_2d = counts.reshape(n_win, n_bins)
+        max_empty = float((counts_2d == 0).mean(axis=1).max())
+        return max_empty > cfg.ampres_empty_fraction, max_empty
 
-    n_spikes = int(total.sum())
-    fraction = n_spikes / n_finite if n_finite else 0.0
-    return n_spikes, fraction, total
+    max_empty = 0.0
+    for start in range(0, n - w + 1, step):
+        seg = x[start : start + w]
+        seg = seg[finite_mask[start : start + w]]
+        if len(seg) < n_bins:
+            continue
+        lo_s, hi_s = float(seg.min()), float(seg.max())
+        if hi_s <= lo_s:
+            max_empty = 1.0
+            continue
+        idx = ((seg - lo_s) * (n_bins / (hi_s - lo_s))).astype(np.intp)
+        np.clip(idx, 0, n_bins - 1, out=idx)
+        hist = np.bincount(idx, minlength=n_bins)
+        empty_fraction = float(np.mean(hist == 0))
+        if empty_fraction > max_empty:
+            max_empty = empty_fraction
+
+    return max_empty > cfg.ampres_empty_fraction, max_empty
 
 
 def amplitude_resolution_test(
@@ -330,30 +484,53 @@ def amplitude_resolution_test(
     """
     cfg = config or ScreeningConfig()
     x = np.asarray(x, dtype=np.float64)
-    finite = x[np.isfinite(x)]
+    finite_mask = np.isfinite(x)
+    return _amplitude_resolution_impl(x, cfg, finite_mask, int(finite_mask.sum()))
+
+
+def _dropout_test_impl(
+    x: np.ndarray,
+    cfg: ScreeningConfig,
+    finite_mask: np.ndarray,
+    finite: np.ndarray,
+) -> tuple[bool, bool, float]:
+    if len(finite) < 2:
+        return False, False, 0.0
+
+    lo, hi = float(finite.min()), float(finite.max())
+    if hi <= lo:
+        # A perfectly flat finite signal is one giant dropout.
+        return True, False, 1.0
+
+    n_bins = cfg.dropout_bins
+    scale = n_bins / (hi - lo)
+    # Uniform-bin arithmetic scaling avoids O(N log B) binary search in digitize.
+    # Non-finite samples get sentinel -1 so they break runs.
+    if len(finite) == len(x):
+        bins = ((x - lo) * scale).astype(np.int32)
+        np.clip(bins, 0, n_bins - 1, out=bins)
+    else:
+        bins = np.full(len(x), -1, dtype=np.int32)
+        f_bins = ((finite - lo) * scale).astype(np.int32)
+        np.clip(f_bins, 0, n_bins - 1, out=f_bins)
+        bins[finite_mask] = f_bins
+
+    values, lengths = _run_lengths(bins)
+    real = values >= 0
+    if not real.any():
+        return False, False, 0.0
+
     n = len(x)
-    if len(finite) < cfg.ampres_bins:
-        return False, 0.0
+    longest = int(lengths[real].max())
+    dropout_fraction = longest / n
 
-    w = int(np.clip(cfg.ampres_window, cfg.ampres_bins, n))
-    step = max(1, w // 2)
-    max_empty = 0.0
-    for start in range(0, n - w + 1, step):
-        seg = x[start : start + w]
-        seg = seg[np.isfinite(seg)]
-        if len(seg) < cfg.ampres_bins:
-            continue
-        lo, hi = float(seg.min()), float(seg.max())
-        if hi <= lo:
-            # Zero variance in the window: a single populated bin, i.e. the
-            # worst possible resolution.
-            max_empty = 1.0
-            continue
-        hist, _ = np.histogram(seg, bins=cfg.ampres_bins, range=(lo, hi))
-        empty_fraction = float(np.mean(hist == 0))
-        max_empty = max(max_empty, empty_fraction)
+    is_extreme = (values == 0) | (values == n_bins - 1)
+    extreme_lengths = lengths[real & is_extreme]
+    longest_extreme = int(extreme_lengths.max()) if extreme_lengths.size else 0
 
-    return max_empty > cfg.ampres_empty_fraction, max_empty
+    soft_flag = dropout_fraction > cfg.dropout_fraction
+    extreme_flag = (longest_extreme / n) > cfg.dropout_extreme_fraction
+    return soft_flag, extreme_flag, dropout_fraction
 
 
 def dropout_test(
@@ -388,39 +565,18 @@ def dropout_test(
     cfg = config or ScreeningConfig()
     x = np.asarray(x, dtype=np.float64)
     finite_mask = np.isfinite(x)
-    finite = x[finite_mask]
-    if len(finite) < 2:
-        return False, False, 0.0
+    finite = x if finite_mask.all() else x[finite_mask]
+    return _dropout_test_impl(x, cfg, finite_mask, finite)
 
-    lo, hi = float(finite.min()), float(finite.max())
-    if hi <= lo:
-        # A perfectly flat finite signal is one giant dropout.
-        return True, False, 1.0
 
-    edges = np.linspace(lo, hi, cfg.dropout_bins + 1)
-    # Bin index in [0, dropout_bins-1]; non-finite samples get a sentinel of -1
-    # so they break runs rather than extending them.
-    bins = np.full(len(x), -1, dtype=np.int64)
-    bins[finite_mask] = np.clip(
-        np.digitize(finite, edges[1:-1]), 0, cfg.dropout_bins - 1
-    )
-
-    values, lengths = _run_lengths(bins)
-    real = values >= 0
-    if not real.any():
-        return False, False, 0.0
-
-    n = len(x)
-    longest = int(lengths[real].max())
-    dropout_fraction = longest / n
-
-    is_extreme = (values == 0) | (values == cfg.dropout_bins - 1)
-    extreme_lengths = lengths[real & is_extreme]
-    longest_extreme = int(extreme_lengths.max()) if extreme_lengths.size else 0
-
-    soft_flag = dropout_fraction > cfg.dropout_fraction
-    extreme_flag = (longest_extreme / n) > cfg.dropout_extreme_fraction
-    return soft_flag, extreme_flag, dropout_fraction
+def _absolute_limits_impl(
+    finite: np.ndarray, limits: tuple[float, float] | None
+) -> tuple[bool, int]:
+    if limits is None:
+        return False, 0
+    lo, hi = limits
+    n_out = int(np.count_nonzero((finite < lo) | (finite > hi)))
+    return n_out > 0, n_out
 
 
 def absolute_limits_test(
@@ -450,8 +606,33 @@ def absolute_limits_test(
     lo, hi = limits
     with np.errstate(invalid="ignore"):
         out = np.isfinite(x) & ((x < lo) | (x > hi))
-    n_out = int(out.sum())
+    n_out = int(np.count_nonzero(out))
     return n_out > 0, n_out
+
+
+def _higher_moment_impl(
+    finite: np.ndarray, cfg: ScreeningConfig
+) -> tuple[float, float, bool, bool]:
+    n = len(finite)
+    if n < 3:
+        return np.nan, np.nan, False, False
+
+    d = finite - finite.mean()
+    d2 = d * d
+    m2 = float(d2.mean())
+    if m2 <= 0:
+        return 0.0, np.nan, False, False
+    # BLAS dot avoids allocating d**3 / d**4 temporaries and pow() overhead.
+    m3 = float(np.dot(d2, d)) / n
+    m4 = float(np.dot(d2, d2)) / n
+    skew = float(m3 / (m2 * np.sqrt(m2)))
+    kurt = float(m4 / (m2 * m2))
+
+    k_soft_lo, k_soft_hi = cfg.kurtosis_soft
+    k_hard_lo, k_hard_hi = cfg.kurtosis_hard
+    hard = bool((abs(skew) > cfg.skewness_hard) or (kurt < k_hard_lo) or (kurt > k_hard_hi))
+    soft = bool((abs(skew) > cfg.skewness_soft) or (kurt < k_soft_lo) or (kurt > k_soft_hi))
+    return skew, kurt, soft, hard
 
 
 def higher_moment_test(
@@ -477,22 +658,9 @@ def higher_moment_test(
     """
     cfg = config or ScreeningConfig()
     x = np.asarray(x, dtype=np.float64)
-    x = x[np.isfinite(x)]
-    if len(x) < 3:
-        return np.nan, np.nan, False, False
-
-    d = x - x.mean()
-    m2 = float(np.mean(d**2))
-    if m2 <= 0:
-        return 0.0, np.nan, False, False
-    skew = float(np.mean(d**3) / m2**1.5)
-    kurt = float(np.mean(d**4) / m2**2)
-
-    k_soft_lo, k_soft_hi = cfg.kurtosis_soft
-    k_hard_lo, k_hard_hi = cfg.kurtosis_hard
-    hard = (abs(skew) > cfg.skewness_hard) or (kurt < k_hard_lo) or (kurt > k_hard_hi)
-    soft = (abs(skew) > cfg.skewness_soft) or (kurt < k_soft_lo) or (kurt > k_soft_hi)
-    return skew, kurt, soft, hard
+    finite_mask = np.isfinite(x)
+    finite = x if finite_mask.all() else x[finite_mask]
+    return _higher_moment_impl(finite, cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -541,14 +709,19 @@ def vickers_mahrt_screen(
 
     for key, arr in signals.items():
         arr = np.asarray(arr, dtype=np.float64)
+        finite_mask = np.isfinite(arr)
+        n_finite = int(np.count_nonzero(finite_mask))
+        finite = arr if n_finite == len(arr) else arr[finite_mask]
 
-        n_spikes, spike_frac, _ = spike_test(arr, cfg)
-        ampres_flag, _ = amplitude_resolution_test(arr, cfg)
-        dropout_soft, dropout_hard, _ = dropout_test(arr, cfg)
-        abslim_flag, abslim_count = absolute_limits_test(
-            arr, cfg.absolute_limits.get(key)
+        n_spikes, spike_frac, _ = _spike_test_impl(arr, cfg, finite_mask, n_finite)
+        ampres_flag, _ = _amplitude_resolution_impl(arr, cfg, finite_mask, n_finite)
+        dropout_soft, dropout_hard, _ = _dropout_test_impl(
+            arr, cfg, finite_mask, finite
         )
-        skew, kurt, moment_soft, moment_hard = higher_moment_test(arr, cfg)
+        abslim_flag, abslim_count = _absolute_limits_impl(
+            finite, cfg.absolute_limits.get(key)
+        )
+        skew, kurt, moment_soft, moment_hard = _higher_moment_impl(finite, cfg)
 
         spike_hard = spike_frac > cfg.spike_hard_fraction
 

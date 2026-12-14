@@ -64,11 +64,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import fft as _fft
 from scipy import optimize
 from scipy.special import xlogy
 
+from ._signal_utils import detrend_linear
 from .constants import D_MOL as D_MOL
 from .constants import NU_AIR as NU_AIR
+from .rotations import rotate_wind
 from .transfer_functions import _trapezoid as _trapz
 from .transfer_functions import tf_lateral_separation as tf_lateral_separation
 
@@ -224,13 +227,7 @@ def despike(x: np.ndarray, window: int = 600, n_mad: float = 6.0) -> np.ndarray:
 
 def double_rotation(u, v, w):
     """Double coordinate rotation (McMillen 1986): v_bar = 0, w_bar = 0."""
-    u, v, w = (np.asarray(a, float) for a in (u, v, w))
-    theta = np.arctan2(np.nanmean(v), np.nanmean(u))
-    u1 = u * np.cos(theta) + v * np.sin(theta)
-    v1 = -u * np.sin(theta) + v * np.cos(theta)
-    phi = np.arctan2(np.nanmean(w), np.nanmean(u1))
-    u2 = u1 * np.cos(phi) + w * np.sin(phi)
-    w2 = -u1 * np.sin(phi) + w * np.cos(phi)
+    u2, v1, w2, _ = rotate_wind(u, v, w)
     return u2, v1, w2
 
 
@@ -261,22 +258,81 @@ def find_lag(
         if expected_s is None
         else (expected_s - search_window_s, expected_s + search_window_s)
     )
+    n = len(w)
     lags = np.arange(
-        max(int(np.ceil(lo * fs)), 3 - len(w)),
-        min(int(np.floor(hi * fs)), len(w) - 3) + 1,
+        max(int(np.ceil(lo * fs)), 3 - n),
+        min(int(np.floor(hi * fs)), n - 3) + 1,
     )
     if not lags.size:
         raise ValueError("lag search has no overlapping samples")
-    r = np.full(lags.size, np.nan)
-    for i, k in enumerate(lags):
-        x, y = (w[: len(w) - k], c[k:]) if k >= 0 else (w[-k:], c[: len(c) + k])
-        ok = np.isfinite(x) & np.isfinite(y)
-        if ok.sum() < 3:
-            continue
-        x, y = x[ok] - x[ok].mean(), y[ok] - y[ok].mean()
-        den = np.linalg.norm(x) * np.linalg.norm(y)
-        if den > 0:
-            r[i] = np.dot(x, y) / den
+
+    # FFT cross-correlation evaluates all lags in O(N log N) instead of O(N * L).
+    # Convention: for lag k >= 0, pair w[0 : n-k] with c[k : n], i.e. sum_i c[i+k]*w[i].
+    fw = np.isfinite(w)
+    fc = np.isfinite(c)
+    all_finite = bool(fw.all() and fc.all())
+    max_abs_k = int(max(abs(lags[0]), abs(lags[-1])))
+    fft_len = _fft.next_fast_len(n + max_abs_k)
+    lag_idx = lags % fft_len
+
+    if all_finite:
+        wc = w - w.mean()
+        cc = c - c.mean()
+        sxy = _fft.irfft(_fft.rfft(cc, fft_len) * np.conj(_fft.rfft(wc, fft_len)), fft_len)[lag_idx]
+
+        cw = np.empty(n + 1, dtype=np.float64)
+        cw[0] = 0.0
+        np.cumsum(wc, out=cw[1:])
+        cw2 = np.empty(n + 1, dtype=np.float64)
+        cw2[0] = 0.0
+        np.cumsum(wc * wc, out=cw2[1:])
+
+        cc_p = np.empty(n + 1, dtype=np.float64)
+        cc_p[0] = 0.0
+        np.cumsum(cc, out=cc_p[1:])
+        cc2 = np.empty(n + 1, dtype=np.float64)
+        cc2[0] = 0.0
+        np.cumsum(cc * cc, out=cc2[1:])
+
+        nk = (n - np.abs(lags)).astype(np.float64)
+        pos = lags >= 0
+        k_pos = np.maximum(lags, 0)
+        k_neg = np.maximum(-lags, 0)
+        n_ov = n - np.abs(lags)
+
+        sw = np.where(pos, cw[n_ov], cw[n] - cw[k_neg])
+        sw2 = np.where(pos, cw2[n_ov], cw2[n] - cw2[k_neg])
+        sc = np.where(pos, cc_p[n] - cc_p[k_pos], cc_p[n_ov])
+        sc2 = np.where(pos, cc2[n] - cc2[k_pos], cc2[n_ov])
+    else:
+        if not fw.any() or not fc.any():
+            raise ValueError("lag requires overlapping finite, nonconstant samples")
+        wc = np.where(fw, w - w[fw].mean(), 0.0)
+        cc = np.where(fc, c - c[fc].mean(), 0.0)
+        mw = fw.astype(np.float64)
+        mc = fc.astype(np.float64)
+
+        W_f = _fft.rfft(wc, fft_len)
+        C_f = _fft.rfft(cc, fft_len)
+        W2_f = _fft.rfft(wc * wc, fft_len)
+        C2_f = _fft.rfft(cc * cc, fft_len)
+        MW_f = _fft.rfft(mw, fft_len)
+        MC_f = _fft.rfft(mc, fft_len)
+
+        sxy = _fft.irfft(C_f * np.conj(W_f), fft_len)[lag_idx]
+        sw = _fft.irfft(MC_f * np.conj(W_f), fft_len)[lag_idx]
+        sw2 = _fft.irfft(MC_f * np.conj(W2_f), fft_len)[lag_idx]
+        sc = _fft.irfft(C_f * np.conj(MW_f), fft_len)[lag_idx]
+        sc2 = _fft.irfft(C2_f * np.conj(MW_f), fft_len)[lag_idx]
+        nk = np.rint(_fft.irfft(MC_f * np.conj(MW_f), fft_len)[lag_idx])
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        num = sxy - (sw * sc) / nk
+        vw = np.maximum(sw2 - (sw * sw) / nk, 0.0)
+        vc = np.maximum(sc2 - (sc * sc) / nk, 0.0)
+        den = np.sqrt(vw * vc)
+        r = np.where((nk >= 3) & (den > 0.0), num / den, np.nan)
+
     if not np.isfinite(r).any():
         raise ValueError("lag requires overlapping finite, nonconstant samples")
     return int(lags[np.nanargmax(np.abs(r))]), lags / fs, r
@@ -323,22 +379,25 @@ def cospectrum(
     if detrend not in ("linear", "constant", "block"):
         raise ValueError("detrend must be linear, constant, or block")
     ok = np.isfinite(w) & np.isfinite(c)
-    if ok.sum() < 3:
+    n_ok = int(np.count_nonzero(ok))
+    if n_ok < 3:
         raise ValueError("cospectrum requires at least three finite pairs")
-    w = np.interp(np.arange(len(w)), np.flatnonzero(ok), w[ok])
-    c = np.interp(np.arange(len(c)), np.flatnonzero(ok), c[ok])
+    N = len(w)
+    if n_ok < N:
+        idx_ok = np.flatnonzero(ok)
+        grid = np.arange(N)
+        w = np.interp(grid, idx_ok, w[ok])
+        c = np.interp(grid, idx_ok, c[ok])
     if np.ptp(w) == 0 or np.ptp(c) == 0:
         raise ValueError("normalised cospectrum requires nonconstant signals")
-    N = len(w)
-    t = np.arange(N)
     if detrend == "linear":
-        w = w - np.polyval(np.polyfit(t, w, 1), t)
-        c = c - np.polyval(np.polyfit(t, c, 1), t)
+        w = detrend_linear(w)
+        c = detrend_linear(c)
     else:
         w = w - w.mean()
         c = c - c.mean()
-    cov = np.mean(w * c)
-    scale = np.sqrt(np.mean(w * w) * np.mean(c * c))
+    cov = float(np.dot(w, c) / N)
+    scale = float(np.sqrt((np.dot(w, w) / N) * (np.dot(c, c) / N)))
     if scale == 0 or abs(cov) <= 1e-12 * scale:
         raise ValueError(
             "normalised cospectrum is undefined for zero or near-zero covariance"
@@ -346,7 +405,7 @@ def cospectrum(
 
     if taper:
         win = np.hamming(N)
-        win /= np.sqrt(np.mean(win**2))  # restore variance
+        win /= np.sqrt(np.dot(win, win) / N)  # restore variance
         w = w * win
         c = c * win
 
@@ -354,12 +413,12 @@ def cospectrum(
     C = np.fft.rfft(c)
     f = np.fft.rfftfreq(N, 1.0 / fs)
     df = fs / N
-    co = 2.0 * np.real(W * np.conj(C)) / N**2 / df  # density, units of cov / Hz
+    co = 2.0 * (W.real * C.real + W.imag * C.imag) / (N * N * df)  # density, units of cov / Hz
     co[0] = 0.0
     if N % 2 == 0:
-        co[-1] /= 2.0  # Nyquist bin not doubled
+        co[-1] *= 0.5  # Nyquist bin not doubled
     f, co = f[1:], co[1:]
-    integral = np.sum(co) * df
+    integral = float(np.sum(co) * df)
     if abs(integral) <= 1e-12 * scale or integral * cov <= 0:
         raise ValueError(
             "tapered covariance cannot be safely rescaled; try taper=False"
@@ -369,18 +428,15 @@ def cospectrum(
     # ogive: cumulative cospectral power from high frequency downward, normalised
     ogive = np.cumsum((co * df)[::-1])[::-1] / cov
 
-    # logarithmic bin averaging
+    # logarithmic bin averaging (vectorised via bincount)
     edges = np.logspace(np.log10(f[0]), np.log10(f[-1]), nbins + 1)
     idx = np.clip(np.searchsorted(edges, f, side="right") - 1, 0, nbins - 1)
-    f_bin: Any = []
-    co_bin: Any = []
-    for b in range(nbins):
-        m = idx == b
-        if m.sum() > 0:
-            f_bin.append(np.exp(np.mean(np.log(f[m]))))
-            co_bin.append(np.mean(co[m]))
-    f_bin = np.array(f_bin)
-    co_bin = np.array(co_bin)
+    counts = np.bincount(idx, minlength=nbins)
+    pop = counts > 0
+    log_f_sum = np.bincount(idx, weights=np.log(f), minlength=nbins)
+    co_sum = np.bincount(idx, weights=co, minlength=nbins)
+    f_bin = np.exp(log_f_sum[pop] / counts[pop])
+    co_bin = co_sum[pop] / counts[pop]
 
     return {
         "f": f,
@@ -795,7 +851,6 @@ def correction_uncertainty(
     0.5 for Griffin forest), d_alpha = 0.2, C = 1.2. dtau_rel applies to
     closed-path systems (they used 0.25 of tau_1); 0 for open path.
     """
-    fx = np.asarray(fx, float)
     fx, tau_b, tau_e = (
         np.asarray(fx, float),
         np.asarray(tau_b, float),
@@ -939,9 +994,11 @@ def plot_transfer_functions(sysc: ECSystem, u: float, ax=None):
     ax = ax or _pyplot().subplots(figsize=(6.5, 4.5))[1]
     n = _freq_grid(sysc.fs, nmin=1e-3, nmax_factor=0.5, npts=800)
     comps = transfer_function_components(n, sysc, u)
+    H = np.ones_like(n)
     for name, v in comps.items():
         ax.semilogx(n, v, lw=1, label=name)
-    ax.semilogx(n, system_transfer_function(n, sysc, u), "k", lw=2.5, label="combined")
+        H = H * v
+    ax.semilogx(n, H, "k", lw=2.5, label="combined")
     ax.set_ylim(0, 1.05)
     ax.set_xlabel("natural frequency (Hz)")
     ax.set_ylabel("transfer function")
@@ -1009,23 +1066,16 @@ def plot_correction_vs_wind(
 ):
     """Massman Fig. 4.6 / 4.8: F vs wind speed with the Eq. 4.7 uncertainty band."""
     ax = ax or _pyplot().subplots(figsize=(6, 4.5))[1]
-    u_range = np.logspace(-1, np.log10(20), 40) if u_range is None else u_range
-    F_an: Any = []
-    dF: Any = []
-    F_int: Any = []
-    for ui in u_range:
-        fx = eta_x * ui / sysc.zd
-        t = equivalent_time_constants(sysc, ui)
-        F_an.append(correction_factor_analytical(fx, t["tau_b"], t["tau_e"]))
-        dF.append(
-            correction_uncertainty(
-                fx, t["tau_b"], t["tau_e"], dfx_rel, dtau_rel=dtau_rel
-            )
-        )
-        F_int.append(correction_factor_integral(sysc, ui, eta_x=eta_x, mu=mu))
-    F_an = np.array(F_an)
-    dF = np.array(dF)
-    F_int = np.array(F_int)
+    u_range = np.logspace(-1, np.log10(20), 40) if u_range is None else np.asarray(u_range, float)
+    fx = eta_x * u_range / sysc.zd
+    t = equivalent_time_constants(sysc, u_range)
+    F_an = correction_factor_analytical(fx, t["tau_b"], t["tau_e"])
+    dF = correction_uncertainty(
+        fx, t["tau_b"], t["tau_e"], dfx_rel, dtau_rel=dtau_rel
+    )
+    F_int = np.array(
+        [correction_factor_integral(sysc, float(ui), eta_x=eta_x, mu=mu) for ui in u_range]
+    )
     ax.fill_between(
         u_range, F_an * (1 - dF), F_an * (1 + dF), color="0.8", label="±dF (Eq. 4.7)"
     )

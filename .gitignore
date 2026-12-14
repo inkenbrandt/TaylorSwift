@@ -28,3 +28,4 @@ examples/data/TOA5_23861_Time_Series_855_2023_06_10_0000.dat
 /examples/outputs/
 **/.ipynb_checkpoints/
 /TaylorSwift_Pipeline
+/src/TaylorSwift/__init__.pyi

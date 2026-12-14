@@ -246,27 +246,33 @@ def scan_toa5_directory(
     file_info = []
     for fp in files:
         try:
-            # Quick peek: grab first data line for timestamp range
-            with open(fp) as fh:
-                for _ in range(4):
-                    fh.readline()
-                first_line = fh.readline().strip()
-
-            if not first_line:
-                continue
-
-            first_ts = _parse_toa5_timestamp(first_line.split(',')[0])
-
-            # Record count (cheap byte scan)
+            # Single binary open: header, first record, chunked line count, and tail.
             with open(fp, 'rb') as fh:
-                n_lines = sum(1 for _ in fh)
-            n_records = n_lines - 4
+                raw_header = [fh.readline() for _ in range(4)]
+                raw_first = fh.readline()
+                first_line = raw_first.decode('utf-8', errors='ignore').strip()
+                if not first_line:
+                    continue
 
-            # Last timestamp from file tail
-            last_ts = None
-            with open(fp, 'rb') as fh:
-                fh.seek(0, 2)
+                first_ts = _parse_toa5_timestamp(first_line.split(',')[0])
+                meta_line = raw_header[0].decode('utf-8', errors='ignore').strip()
+
+                # Count remaining newlines in 1 MB chunks (much faster than line iteration).
+                n_lines = sum(1 for ln in raw_header if ln) + (1 if raw_first else 0)
+                last_byte = raw_first[-1:]
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    n_lines += chunk.count(b'\n')
+                    last_byte = chunk[-1:]
+                if last_byte and last_byte != b'\n':
+                    n_lines += 1
+                n_records = n_lines - 4
+
+                # Last timestamp from file tail
                 fsize = fh.tell()
+                last_ts = None
                 fh.seek(max(0, fsize - 2048))
                 tail = fh.read().decode('utf-8', errors='ignore')
                 lines = [ln for ln in tail.strip().split('\n') if ln]
@@ -276,15 +282,12 @@ def scan_toa5_directory(
                     except Exception:
                         pass
 
-            # Metadata from header row
-            with open(fp) as fh:
-                meta_line = fh.readline().strip()
             meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
 
             file_info.append({
                 'path':            fp,
                 'filename':        fp.name,
-                'size_mb':         fp.stat().st_size / (1024 * 1024),
+                'size_mb':         fsize / (1024 * 1024),
                 'first_timestamp': first_ts,
                 'last_timestamp':  last_ts,
                 'n_records':       n_records,

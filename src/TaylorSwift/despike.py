@@ -236,8 +236,7 @@ def ukde_despike(series, prob_threshold=1e-4, max_iter=10):
         # --- Robust scale and bandwidth ---
         # Use IQR-normalised Silverman bandwidth so that outliers do not
         # inflate the bandwidth and become invisible in the KDE tails.
-        med = np.median(clean_data)
-        q25, q75 = np.percentile(clean_data, [25, 75])
+        q25, med, q75 = np.percentile(clean_data, [25, 50, 75])
         iqr = q75 - q25
         if iqr <= 0:
             break
@@ -259,12 +258,11 @@ def ukde_despike(series, prob_threshold=1e-4, max_iter=10):
             break
 
         # Evaluate at *all* clean samples; points outside the KDE grid get
-        # fill_value=0 — ensuring extreme outliers are always flagged.
-        f_density = interp1d(
-            x_grid, y_grid, kind="linear", fill_value=0.0, bounds_error=False
-        )
+        # density=0 — ensuring extreme outliers are always flagged.
         densities = np.zeros(n)
-        densities[clean_indices] = f_density(clean_data)
+        densities[clean_indices] = np.interp(
+            clean_data, x_grid, y_grid, left=0.0, right=0.0
+        )
 
         # Flag samples whose normalised density is below the threshold
         spikes = (densities < (prob_threshold * peak)) & clean_indices
@@ -338,8 +336,7 @@ def polars_ukde_despike(
         clean_data = data[finite]
         spikes = np.zeros(len(data), dtype=bool)
         if len(clean_data) >= 4:
-            med = np.median(clean_data)
-            q25, q75 = np.percentile(clean_data, [25, 75])
+            q25, med, q75 = np.percentile(clean_data, [25, 50, 75])
             iqr = q75 - q25
             if iqr > 0:
                 bw = 0.9 * (iqr / 1.349) * len(clean_data) ** (-0.2)
@@ -567,21 +564,46 @@ def spike_detection(
         _loop(range(n))
         return spikes
 
-    # Interior samples i in [half, n - half] all see a full window, so their
-    # statistics come from one vectorised pass over a sliding-window view.
-    # Chunked so the temporaries stay bounded on long records.
-    windows = np.lib.stride_tricks.sliding_window_view(data, width)
-    chunk = max(1, 4_000_000 // width)
-    for s in range(0, windows.shape[0], chunk):
-        block = windows[s : s + chunk]
-        mean = block.mean(axis=1)
-        std = block.std(axis=1)
-        centre = data[s + half : s + half + block.shape[0]]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            z = np.abs(centre - mean) / std
-            spikes[s + half : s + half + block.shape[0]] = (std > 0) & (
-                z > z_threshold
-            )
+    data_f = np.asarray(data, dtype=np.float64)
+    if np.isfinite(data_f).all():
+        # O(N) prefix-sum path for interior samples i in [half, n - half].
+        # Shifting by data_f[0] prevents catastrophic cancellation in s2 - mean^2
+        # on series with a large offset relative to their variance.
+        shift = float(data_f[0])
+        xs = data_f - shift
+        cs = np.empty(n + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(xs, out=cs[1:])
+
+        cs2 = np.empty(n + 1, dtype=np.float64)
+        cs2[0] = 0.0
+        np.cumsum(xs * xs, out=cs2[1:])
+
+        # Window for i in [half, n - half] is [i - half, i + half), length width.
+        n_int = n - width + 1
+        inv_w = 1.0 / width
+        mean_s = (cs[width : n + 1] - cs[:n_int]) * inv_w
+        var = (cs2[width : n + 1] - cs2[:n_int]) * inv_w - mean_s * mean_s
+        np.maximum(var, 0.0, out=var)
+        std = np.sqrt(var)
+        centre_s = xs[half : half + n_int]
+        spikes[half : half + n_int] = (std > 0) & (
+            np.abs(centre_s - mean_s) > z_threshold * std
+        )
+    else:
+        # Fallback when non-finite values are present: exact per-window mean/std.
+        windows = np.lib.stride_tricks.sliding_window_view(data_f, width)
+        chunk = max(1, 4_000_000 // width)
+        for s in range(0, windows.shape[0], chunk):
+            block = windows[s : s + chunk]
+            mean = block.mean(axis=1)
+            std = block.std(axis=1)
+            centre = data_f[s + half : s + half + block.shape[0]]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                z = np.abs(centre - mean) / std
+                spikes[s + half : s + half + block.shape[0]] = (std > 0) & (
+                    z > z_threshold
+                )
 
     # Truncated windows at the boundaries keep the original per-sample path.
     _loop(range(half))

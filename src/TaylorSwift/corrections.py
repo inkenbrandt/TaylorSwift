@@ -47,6 +47,7 @@ Horst, T.W., Wilczak, J.M. & Cook, D. (2015). Correction of a non-orthogonal,
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -59,6 +60,11 @@ from .transfer_functions import (
     _trapezoid,
     combined_transfer_function,
     kaimal_cospec_model,
+    tf_block_average,
+    tf_first_order_response,
+    tf_scalar_path_averaging,
+    tf_sensor_separation,
+    tf_sonic_line_averaging,
 )
 
 if TYPE_CHECKING:
@@ -112,15 +118,19 @@ def shadow_correction(
         Uyh = h[1, 0] * Ux + h[1, 1] * Uy + h[1, 2] * Uz
         Uzh = h[2, 0] * Ux + h[2, 1] * Uy + h[2, 2] * Uz
 
-        scalar = np.sqrt(Ux**2 + Uy**2 + Uz**2)
+        scalar = np.sqrt(Ux * Ux + Uy * Uy + Uz * Uz)
         with np.errstate(invalid="ignore", divide="ignore"):
-            Theta1 = np.arccos(np.clip(np.abs(Uxh) / scalar, 0.0, 1.0))
-            Theta2 = np.arccos(np.clip(np.abs(Uyh) / scalar, 0.0, 1.0))
-            Theta3 = np.arccos(np.clip(np.abs(Uzh) / scalar, 0.0, 1.0))
+            c1 = np.clip(np.abs(Uxh) / scalar, 0.0, 1.0)
+            c2 = np.clip(np.abs(Uyh) / scalar, 0.0, 1.0)
+            c3 = np.clip(np.abs(Uzh) / scalar, 0.0, 1.0)
+            # sin(arccos(c)) == sqrt(1 - c^2) for c in [0, 1]
+            s1 = np.sqrt(1.0 - c1 * c1)
+            s2 = np.sqrt(1.0 - c2 * c2)
+            s3 = np.sqrt(1.0 - c3 * c3)
 
-        Uxa = Uxh / (0.84 + 0.16 * np.sin(Theta1))
-        Uya = Uyh / (0.84 + 0.16 * np.sin(Theta2))
-        Uza = Uzh / (0.84 + 0.16 * np.sin(Theta3))
+        Uxa = Uxh / (0.84 + 0.16 * s1)
+        Uya = Uyh / (0.84 + 0.16 * s2)
+        Uza = Uzh / (0.84 + 0.16 * s3)
 
         Ux = hinv[0, 0] * Uxa + hinv[0, 1] * Uya + hinv[0, 2] * Uza
         Uy = hinv[1, 0] * Uxa + hinv[1, 1] * Uya + hinv[1, 2] * Uza
@@ -258,6 +268,18 @@ def wpl_correction(
 # ===================================================================
 
 
+@lru_cache(maxsize=16)
+def _kaimal_grid(
+    f_nd_min: float, f_nd_max: float, n_freqs: int, is_momentum: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Cached dimensionless frequency grid, log grid, Kaimal model, and integral."""
+    f_nd = np.logspace(np.log10(f_nd_min), np.log10(f_nd_max), n_freqs)
+    ln_f = np.log(f_nd)
+    Co_model = kaimal_cospec_model(f_nd, "wu" if is_momentum else "wT")
+    num = float(_trapezoid(Co_model, ln_f))
+    return f_nd, ln_f, Co_model, num
+
+
 def compute_spectral_correction_factor(
     u_mean: float,
     z_eff: float,
@@ -313,14 +335,12 @@ def compute_spectral_correction_factor(
     if not np.isfinite(u_mean) or u_mean < 0.5:
         return np.nan
 
-    # Dimensionless frequency grid
-    f_nd = np.logspace(np.log10(f_nd_range[0]), np.log10(f_nd_range[1]), n_freqs)
+    f_nd, ln_f, Co_model, num = _kaimal_grid(
+        float(f_nd_range[0]), float(f_nd_range[1]), int(n_freqs), flux_type == "wu"
+    )
 
     # Convert to natural frequency: n = f_nd * U / z
-    freq = f_nd * u_mean / z_eff
-
-    # Model cospectrum (the "true" shape)
-    Co_model = kaimal_cospec_model(f_nd, flux_type)
+    freq = f_nd * (u_mean / z_eff)
 
     # Combined transfer function
     T = combined_transfer_function(
@@ -328,12 +348,8 @@ def compute_spectral_correction_factor(
         apply_low_freq=apply_low_freq, apply_high_freq=apply_high_freq,
     )
 
-    # Integration in log-frequency space: ∫ Co d(ln f)
-    # Numerator: integral of true cospectrum
-    num = _trapezoid(Co_model, np.log(f_nd))
-
-    # Denominator: integral of attenuated cospectrum
-    den = _trapezoid(T * Co_model, np.log(f_nd))
+    # Denominator: integral of attenuated cospectrum in log-frequency space
+    den = float(_trapezoid(T * Co_model, ln_f))
 
     if den > 1e-12:
         cf = num / den
@@ -410,6 +426,77 @@ def horst_analytical_correction(
 # ===================================================================
 
 
+_OWNED_CORRECTION_KEYS: frozenset[str] = frozenset(
+    {
+        f"{prefix}{flux}{suffix}"
+        for flux in ("wT", "wu", "wCO2", "wH2O")
+        for prefix, suffix in (
+            ("cf_", ""),
+            ("cov_", "_corrected"),
+            ("cov_", "_deconvolved"),
+        )
+    }
+    | {"H_corrected", "H_deconvolved"}
+)
+
+
+def _massman_factors_for_interval(
+    u_mean: float,
+    z_eff: float,
+    instrument: SiteConfig,
+    averaging_period: float,
+    *,
+    apply_low_freq: bool,
+    apply_high_freq: bool,
+) -> dict[str, float]:
+    """Compute all 4 Massman correction factors sharing common grid & TFs."""
+    f_nd, ln_f, co_scalar, num_scalar = _kaimal_grid(1e-4, 1e3, 10000, False)
+    _, _, co_wu, num_wu = _kaimal_grid(1e-4, 1e3, 10000, True)
+
+    freq = f_nd * (u_mean / z_eff)
+    T_low = (
+        tf_block_average(freq, averaging_period)
+        if apply_low_freq
+        else np.ones_like(freq)
+    )
+
+    def _cf_from_tf(T: np.ndarray, co: np.ndarray, num: float) -> float:
+        den = float(_trapezoid(np.clip(T, 1e-10, 1.0) * co, ln_f))
+        return max(num / den, 1.0) if den > 1e-12 else np.nan
+
+    if not apply_high_freq:
+        cf_scalar = _cf_from_tf(T_low, co_scalar, num_scalar)
+        cf_wu = _cf_from_tf(T_low, co_wu, num_wu)
+        return {"wT": cf_scalar, "wu": cf_wu, "wCO2": cf_scalar, "wH2O": cf_scalar}
+
+    T_sonic_w = tf_sonic_line_averaging(freq, u_mean, instrument.sonic_path_length)
+    T_base = T_low * T_sonic_w
+
+    T_wT = T_base * tf_first_order_response(freq, instrument.tau_T)
+    T_wu = T_base * T_sonic_w
+
+    T_irga_shared = (
+        T_base
+        * tf_scalar_path_averaging(freq, u_mean, instrument.irga_path_length)
+        * tf_sensor_separation(freq, u_mean, instrument.sensor_separation_total)
+    )
+    T_co2 = T_irga_shared * tf_first_order_response(freq, instrument.tau_co2)
+    if instrument.tau_h2o == instrument.tau_co2:
+        cf_co2 = _cf_from_tf(T_co2, co_scalar, num_scalar)
+        cf_h2o = cf_co2
+    else:
+        cf_co2 = _cf_from_tf(T_co2, co_scalar, num_scalar)
+        T_h2o = T_irga_shared * tf_first_order_response(freq, instrument.tau_h2o)
+        cf_h2o = _cf_from_tf(T_h2o, co_scalar, num_scalar)
+
+    return {
+        "wT": _cf_from_tf(T_wT, co_scalar, num_scalar),
+        "wu": _cf_from_tf(T_wu, co_wu, num_wu),
+        "wCO2": cf_co2,
+        "wH2O": cf_h2o,
+    }
+
+
 def apply_spectral_corrections(
     results: list[SpectralResult],
     site_config: SiteConfig,
@@ -466,16 +553,12 @@ def apply_spectral_corrections(
     if method not in {"massman", "horst"}:
         raise ValueError(f"Unknown method: {method}")
     z_eff = site_config.z_eff
+    avg_period = site_config.averaging_period
 
     for res in results:
         flags = res.qc_flags
-        owned = {f"{prefix}{flux}{suffix}"
-                 for flux in ("wT", "wu", "wCO2", "wH2O")
-                 for prefix, suffix in (("cf_", ""), ("cov_", "_corrected"),
-                                        ("cov_", "_deconvolved"))}
-        owned.update(("H_corrected", "H_deconvolved"))
         for key in list(flags):
-            if key in owned or key.startswith(("wpl_", "spectral_")):
+            if key in _OWNED_CORRECTION_KEYS or key.startswith(("wpl_", "spectral_")):
                 del flags[key]
         res.corrected_spectra.clear()
         enabled = apply_low_freq or apply_high_freq
@@ -488,17 +571,30 @@ def apply_spectral_corrections(
             spectral_status=("skipped_invalid_wind" if enabled and not valid_wind
                              else "applied" if enabled else "disabled"),
         )
-        for flux_type in ["wT", "wu", "wCO2", "wH2O"]:
+
+        massman_cfs: dict[str, float] | None = None
+        horst_lf_cfs: dict[str, float] | None = None
+        if enabled and valid_wind:
+            if method == "massman":
+                massman_cfs = _massman_factors_for_interval(
+                    res.u_mean, z_eff, instrument, avg_period,
+                    apply_low_freq=apply_low_freq, apply_high_freq=apply_high_freq,
+                )
+            elif apply_low_freq:
+                horst_lf_cfs = _massman_factors_for_interval(
+                    res.u_mean, z_eff, instrument, avg_period,
+                    apply_low_freq=True, apply_high_freq=False,
+                )
+
+        freq_validated = False
+        widths: np.ndarray | None = None
+        for flux_type in ("wT", "wu", "wCO2", "wH2O"):
             if not enabled:
                 cf = 1.0
             elif not valid_wind:
                 cf = np.nan
-            elif method == "massman":
-                cf = compute_spectral_correction_factor(
-                    res.u_mean, z_eff, instrument, site_config.averaging_period,
-                    flux_type, apply_low_freq=apply_low_freq,
-                    apply_high_freq=apply_high_freq,
-                )
+            elif massman_cfs is not None:
+                cf = massman_cfs[flux_type]
             else:
                 # Separable approximation: analytical HF times numerical LF.
                 cf = 1.0
@@ -507,28 +603,30 @@ def apply_spectral_corrections(
                     tau_path = instrument.irga_path_length / (2.0 * np.pi * res.u_mean)
                     tau_eff = np.sqrt(tau_eff**2 + tau_path**2)
                     cf = horst_analytical_correction(res.u_mean, z_eff, tau_eff, flux_type)
-                if apply_low_freq:
-                    cf *= compute_spectral_correction_factor(
-                        res.u_mean, z_eff, instrument, site_config.averaging_period,
-                        flux_type, apply_low_freq=True, apply_high_freq=False,
-                    )
+                if horst_lf_cfs is not None:
+                    cf *= horst_lf_cfs[flux_type]
             flags[f"cf_{flux_type}"] = cf
             flags[f"cov_{flux_type}_corrected"] = getattr(res, f"cov_{flux_type}") * cf
             flags[f"cov_{flux_type}_deconvolved"] = np.nan
             cosp = getattr(res, f"cosp_{flux_type}")
             if not np.isfinite(cf) or len(cosp) == 0:
                 continue
-            if (len(cosp) != len(res.freq) or np.any(~np.isfinite(res.freq))
-                    or np.any(res.freq <= 0) or np.any(np.diff(res.freq) <= 0)):
+            if len(cosp) != len(res.freq):
                 raise ValueError("Correction frequencies must be positive, increasing and match cospectra")
+            if not freq_validated:
+                if (np.any(~np.isfinite(res.freq))
+                        or np.any(res.freq <= 0) or np.any(np.diff(res.freq) <= 0)):
+                    raise ValueError("Correction frequencies must be positive, increasing and match cospectra")
+                widths = np.diff(np.log(res.freq))
+                freq_validated = True
             transfer = combined_transfer_function(
-                res.freq, res.u_mean, instrument, site_config.averaging_period,
+                res.freq, res.u_mean, instrument, avg_period,
                 flux_type, apply_low_freq=apply_low_freq,
                 apply_high_freq=apply_high_freq,
             )
             corrected = cosp / transfer
             # Integrate binned n Co(n) over ln(n), independently of model CF.
-            widths = np.diff(np.log(res.freq))
+            assert widths is not None
             areas = 0.5 * (corrected[:-1] + corrected[1:]) * widths
             ogive = np.concatenate((np.cumsum(areas[::-1])[::-1], [0.0]))
             cov = float(ogive[0]) if len(corrected) > 1 else np.nan
@@ -630,28 +728,52 @@ def enrich_results_with_means(
     if not isinstance(df, pl.DataFrame):
         df = pl.from_pandas(df)
 
-    for res in results:
-        if res.timestamp_start is None or res.timestamp_end is None:
+    if len(df) == 0 or not results:
+        return results
+
+    if df["TIMESTAMP"].null_count() > 0:
+        df = df.filter(pl.col("TIMESTAMP").is_not_null())
+    if len(df) == 0:
+        return results
+    if not df["TIMESTAMP"].is_sorted():
+        df = df.sort("TIMESTAMP")
+
+    ts = df["TIMESTAMP"].to_numpy()
+    co2_col = df["CO2_density"] if "CO2_density" in df.columns else None
+    h2o_col = df["H2O_density"] if "H2O_density" in df.columns else None
+    pa_col = df["PA"] if "PA" in df.columns else None
+
+    valid_results = [
+        res for res in results
+        if res.timestamp_start is not None and res.timestamp_end is not None
+    ]
+    if not valid_results:
+        return results
+
+    starts_np = np.array(
+        [r.timestamp_start for r in valid_results], dtype="datetime64[us]"
+    ).astype(ts.dtype)
+    ends_np = np.array(
+        [r.timestamp_end for r in valid_results], dtype="datetime64[us]"
+    ).astype(ts.dtype)
+    lo_idx = np.searchsorted(ts, starts_np, side="left")
+    hi_idx = np.searchsorted(ts, ends_np, side="left")
+
+    for res, lo, hi in zip(valid_results, lo_idx, hi_idx, strict=True):
+        s_i, e_i = int(lo), int(hi)
+        if e_i <= s_i:
             continue
-
-        sub = df.filter(
-            (pl.col("TIMESTAMP") >= res.timestamp_start)
-            & (pl.col("TIMESTAMP") < res.timestamp_end)
-        )
-
-        if len(sub) == 0:
-            continue
-
-        if "CO2_density" in sub.columns:
-            val = sub["CO2_density"].mean()
+        length = e_i - s_i
+        if co2_col is not None:
+            val = co2_col.slice(s_i, length).mean()
             if val is not None:
                 res.co2_mean = float(val)
-        if "H2O_density" in sub.columns:
-            val = sub["H2O_density"].mean()
+        if h2o_col is not None:
+            val = h2o_col.slice(s_i, length).mean()
             if val is not None:
                 res.h2o_mean = float(val)
-        if "PA" in sub.columns:
-            val = sub["PA"].mean()
+        if pa_col is not None:
+            val = pa_col.slice(s_i, length).mean()
             if val is not None:
                 res.P_mean = float(val)
 
