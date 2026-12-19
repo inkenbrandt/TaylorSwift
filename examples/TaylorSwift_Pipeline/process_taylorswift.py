@@ -312,7 +312,7 @@ def process_station(
     averaging_period: float = 60.0,
     tau_scalar: float = 0.02,
     raw_spike_filter: str = "ukde_hourly",
-    min_sig_strgth: float | None = 0.7,
+    min_sig_strgth: float | None = None,
     ukde_prob_threshold: float = 1e-4,
     ukde_max_iter: int = 3,
     ukde_bulk_iqr: float = 4.0,
