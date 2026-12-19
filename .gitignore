@@ -27,3 +27,7 @@ examples/data/TOA5_23861_Time_Series_855_2023_06_10_0000.dat
 /CONTEXT.md
 /examples/outputs/
 **/.ipynb_checkpoints/
+/TaylorSwift_Pipeline
+/src/TaylorSwift/__init__.pyi
+/taylorswift_spectra.egg-info
+/examples/TaylorSwift_Pipeline/Myton_LE_results

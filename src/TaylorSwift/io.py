@@ -254,37 +254,41 @@ def scan_toa5_directory(
     file_info = []
     for fp in files:
         try:
-            # Quick peek: grab header & first data line in binary mode so
-            # TOB1/TOB3 files yield a clear message instead of a codec error.
+            # Single binary open: header, first record, chunked line count,
+            # and tail.  Binary mode lets TOB1/TOB3 files yield a clear
+            # message instead of a codec error.
             with open(fp, 'rb') as fh:
-                raw_hdr = [fh.readline() for _ in range(5)]
-            meta_line = raw_hdr[0].decode('utf-8', errors='replace').strip()
-            meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
-            if meta_parts and meta_parts[0].upper() in {'TOB1', 'TOB2', 'TOB3'}:
-                raise ValueError(
-                    f"Unsupported Campbell binary format {meta_parts[0]!r}"
-                )
-            first_line = (
-                raw_hdr[4].decode('utf-8', errors='replace').strip()
-                if len(raw_hdr) > 4
-                else ''
-            )
+                raw_header = [fh.readline() for _ in range(4)]
+                meta_line = raw_header[0].decode('utf-8', errors='replace').strip()
+                meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
+                if meta_parts and meta_parts[0].upper() in {'TOB1', 'TOB2', 'TOB3'}:
+                    raise ValueError(
+                        f"Unsupported Campbell binary format {meta_parts[0]!r}"
+                    )
 
-            if not first_line:
-                continue
+                raw_first = fh.readline()
+                first_line = raw_first.decode('utf-8', errors='replace').strip()
+                if not first_line:
+                    continue
 
-            first_ts = _parse_toa5_timestamp(first_line.split(',')[0])
+                first_ts = _parse_toa5_timestamp(first_line.split(',')[0])
 
-            # Record count (cheap byte scan)
-            with open(fp, 'rb') as fh:
-                n_lines = sum(1 for _ in fh)
-            n_records = n_lines - 4
+                # Count remaining newlines in 1 MB chunks (much faster than line iteration).
+                n_lines = sum(1 for ln in raw_header if ln) + (1 if raw_first else 0)
+                last_byte = raw_first[-1:]
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    n_lines += chunk.count(b'\n')
+                    last_byte = chunk[-1:]
+                if last_byte and last_byte != b'\n':
+                    n_lines += 1
+                n_records = n_lines - 4
 
-            # Last timestamp from file tail
-            last_ts = None
-            with open(fp, 'rb') as fh:
-                fh.seek(0, 2)
+                # Last timestamp from file tail
                 fsize = fh.tell()
+                last_ts = None
                 fh.seek(max(0, fsize - 2048))
                 tail = fh.read().decode('utf-8', errors='ignore')
                 lines = [ln for ln in tail.strip().split('\n') if ln]
@@ -297,7 +301,7 @@ def scan_toa5_directory(
             file_info.append({
                 'path':            fp,
                 'filename':        fp.name,
-                'size_mb':         fp.stat().st_size / (1024 * 1024),
+                'size_mb':         fsize / (1024 * 1024),
                 'first_timestamp': first_ts,
                 'last_timestamp':  last_ts,
                 'n_records':       n_records,

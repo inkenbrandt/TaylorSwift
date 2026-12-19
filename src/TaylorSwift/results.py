@@ -325,29 +325,36 @@ def spectra_to_dataframe(results: Sequence[SpectralResult]) -> pl.DataFrame:
     -------
     pl.DataFrame
     """
-    frames: list[pl.DataFrame] = []
-    for res in results:
-        n = len(res.freq)
-        if n == 0:
-            continue
-        data: dict[str, Any] = {
-            "timestamp_start": [res.timestamp_start] * n,
-            "freq": np.asarray(res.freq, dtype=np.float64),
-            "freq_nd": _column_or_nan(res.freq_nd, n),
-        }
-        for name in _SPECTRA_FIELDS:
-            data[name] = _column_or_nan(getattr(res, name), n)
-        frames.append(
-            pl.DataFrame(data, schema_overrides={"timestamp_start": pl.Datetime})
-        )
-
-    if not frames:
+    non_empty = [res for res in results if len(res.freq) > 0]
+    if not non_empty:
         schema: dict[str, Any] = {"timestamp_start": pl.Datetime}
         schema.update(
             {name: pl.Float64 for name in ("freq", "freq_nd", *_SPECTRA_FIELDS)}
         )
         return pl.DataFrame(schema=schema)
-    return pl.concat(frames)
+
+    timestamps: list[datetime | None] = []
+    freqs: list[np.ndarray] = []
+    freqs_nd: list[np.ndarray] = []
+    spec_cols: dict[str, list[np.ndarray]] = {name: [] for name in _SPECTRA_FIELDS}
+
+    for res in non_empty:
+        n = len(res.freq)
+        timestamps.extend([res.timestamp_start] * n)
+        freqs.append(np.asarray(res.freq, dtype=np.float64))
+        freqs_nd.append(_column_or_nan(res.freq_nd, n))
+        for name in _SPECTRA_FIELDS:
+            spec_cols[name].append(_column_or_nan(getattr(res, name), n))
+
+    data: dict[str, Any] = {
+        "timestamp_start": timestamps,
+        "freq": np.concatenate(freqs),
+        "freq_nd": np.concatenate(freqs_nd),
+    }
+    for name in _SPECTRA_FIELDS:
+        data[name] = np.concatenate(spec_cols[name])
+
+    return pl.DataFrame(data, schema_overrides={"timestamp_start": pl.Datetime})
 
 
 def _column_or_nan(arr: np.ndarray, n: int) -> np.ndarray:

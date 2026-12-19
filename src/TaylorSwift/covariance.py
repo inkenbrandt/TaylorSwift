@@ -11,12 +11,15 @@ def calc_cov(x, y) -> float:
     mask = np.isfinite(x) & np.isfinite(y)
     if not np.any(mask):
         return float("nan")
-    x = x[mask]
-    y = y[mask]
+    if not mask.all():
+        x = x[mask]
+        y = y[mask]
     n = len(x)
     if n < 2:
         return float("nan")
-    return float(np.sum((x - x.mean()) * (y - y.mean())) / (n - 1))
+    xc = x - x.mean()
+    yc = y - y.mean()
+    return float(np.dot(xc, yc) / (n - 1))
 
 
 def calc_MSE(y) -> float:
@@ -24,8 +27,10 @@ def calc_MSE(y) -> float:
     mask = np.isfinite(y)
     if not np.any(mask):
         return float("nan")
-    y = y[mask]
-    return float(np.mean((y - y.mean()) ** 2))
+    if not mask.all():
+        y = y[mask]
+    yc = y - y.mean()
+    return float(np.dot(yc, yc) / len(yc))
 
 
 class _PreparedSeries:
@@ -99,32 +104,29 @@ def _max_cov_pair(px: _PreparedSeries, py: _PreparedSeries, lag: int):
         )
 
     # Lags with a non-empty overlap (mirrors the slicing of the naive loop).
-    lags = [k for k in range(-lag, lag + 1) if n - abs(k) > 0]
-    if not lags:
+    max_k = min(lag, n - 1)
+    if max_k < 0:
         return []
+    lags = np.arange(-max_k, max_k + 1, dtype=np.intp)
 
     if not px.any_finite or not py.any_finite:
-        return [(lags[0], float("nan"))]
+        return [(int(lags[0]), float("nan"))]
 
     # One inverse transform yields the sliding products at every lag:
     # sxy_all[k % L] = sum_i centered_x[i + k] * centered_y[i].
     L = px.L
     sxy_all = _fft.irfft(px.spec * np.conj(py.spec), L)
+    lag_idx = lags % L
 
-    covs = np.empty(len(lags))
     if px.all_finite and py.all_finite:
-        # Prefix sums give each lag's segment sums in O(1).
+        # Prefix sums give each lag's segment sums in O(1), vectorised across lags.
         cx, cy = px.prefix, py.prefix
-        for j, k in enumerate(lags):
-            nk = n - abs(k)
-            if nk < 2:
-                covs[j] = np.nan
-                continue
-            if k >= 0:
-                sx, sy = cx[n] - cx[k], cy[nk]
-            else:
-                sx, sy = cx[nk], cy[n] - cy[-k]
-            covs[j] = (sxy_all[k % L] - sx * sy / nk) / (nk - 1.0)
+        nk = (n - np.abs(lags)).astype(np.float64)
+        pos = lags >= 0
+        sx = np.where(pos, cx[n] - cx[np.maximum(lags, 0)], cx[n - np.abs(lags)])
+        sy = np.where(pos, cy[n - np.abs(lags)], cy[n] - cy[np.maximum(-lags, 0)])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            covs = np.where(nk >= 2.0, (sxy_all[lag_idx] - sx * sy / nk) / (nk - 1.0), np.nan)
     else:
         # NaN-aware path: pair counts and segment sums restricted to samples
         # where both series are finite, via correlations with the masks.
@@ -133,13 +135,13 @@ def _max_cov_pair(px: _PreparedSeries, py: _PreparedSeries, lag: int):
         nk_all = np.rint(  # integer pair counts
             _fft.irfft(px.mask_spec * np.conj(py.mask_spec), L)
         )
-        for j, k in enumerate(lags):
-            i = k % L
-            nk = nk_all[i]
-            if nk < 2:
-                covs[j] = np.nan
-                continue
-            covs[j] = (sxy_all[i] - sx_all[i] * sy_all[i] / nk) / (nk - 1.0)
+        nk = nk_all[lag_idx]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            covs = np.where(
+                nk >= 2.0,
+                (sxy_all[lag_idx] - sx_all[lag_idx] * sy_all[lag_idx] / nk) / (nk - 1.0),
+                np.nan,
+            )
 
     # Selection mirrors max(candidates, key=abs): NaNs never displace an
     # earlier candidate, and a leading NaN is never displaced.
@@ -148,7 +150,7 @@ def _max_cov_pair(px: _PreparedSeries, py: _PreparedSeries, lag: int):
         best = 0
     else:
         best = int(np.nanargmax(abs_covs))
-    return [(lags[best], float(covs[best]))]
+    return [(int(lags[best]), float(covs[best]))]
 
 
 def calc_max_covariance(x, y, lag: int = 10):
@@ -166,11 +168,16 @@ def calc_max_covariance(x, y, lag: int = 10):
 
 
 def calc_covar(Ux, Uy, Uz, Ts, Q, pV) -> dict[str, float]:
-    data = {"Ux": Ux, "Uy": Uy, "Uz": Uz, "Ts": Ts, "Q": Q, "pV": pV}
-    out = {}
-    for k1, v1 in data.items():
-        for k2, v2 in data.items():
-            out[f"{k1}-{k2}"] = calc_cov(v1, v2)
+    keys = ("Ux", "Uy", "Uz", "Ts", "Q", "pV")
+    vals = (Ux, Uy, Uz, Ts, Q, pV)
+    out: dict[str, float] = {}
+    for i, (k1, v1) in enumerate(zip(keys, vals, strict=True)):
+        for j in range(i, len(keys)):
+            k2, v2 = keys[j], vals[j]
+            c = calc_cov(v1, v2)
+            out[f"{k1}-{k2}"] = c
+            if i != j:
+                out[f"{k2}-{k1}"] = c
     return out
 
 

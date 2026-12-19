@@ -105,25 +105,15 @@ def compute_cospectrum(
     # Apply Hamming window to reduce spectral leakage
     window = np.hamming(N)
     # Window energy for density normalization
-    S2 = np.sum(window**2)
+    S2 = float(np.dot(window, window))
 
-    xw = x * window
-    yw = y * window
+    X = np.fft.rfft(x * window)
+    Y = np.fft.rfft(y * window)
 
-    X = np.fft.rfft(xw)
-    Y = np.fft.rfft(yw)
+    # Real part of cross-spectral density, normalised by fs * S2
+    cospec = (X.real * Y.real + X.imag * Y.imag) / (fs * S2)
 
-    # Cross-spectral density (two-sided -> one-sided)
-    Sxy = X * np.conj(Y)
-
-    # Normalise: divide by fs * S2 to get spectral density
-    # (S2 corrects for the window energy)
-    Sxy = Sxy / (fs * S2)
-
-    _scale_one_sided(Sxy, N)
-
-    # Cospectrum = real part
-    cospec = np.real(Sxy)
+    _scale_one_sided(cospec, N)
 
     # Frequencies
     freq = np.fft.rfftfreq(N, d=1.0 / fs)
@@ -155,13 +145,69 @@ def compute_spectrum(x: np.ndarray, fs: float) -> tuple[np.ndarray, np.ndarray]:
     Uses the windowed identity in :func:`compute_cospectrum` with ``y = x``;
     its discrete integral need not equal the unwindowed sample variance.
     """
-    freq, cospec = compute_cospectrum(x, x, fs)
-    return freq, cospec
+    N = len(x)
+    window = np.hamming(N)
+    S2 = float(np.dot(window, window))
+
+    X = np.fft.rfft(x * window)
+    psd = (X.real * X.real + X.imag * X.imag) / (fs * S2)
+    _scale_one_sided(psd, N)
+
+    freq = np.fft.rfftfreq(N, d=1.0 / fs)
+    return freq[1:], psd[1:]
 
 
 # ---------------------------------------------------------------------------
 # Logarithmic frequency binning
 # ---------------------------------------------------------------------------
+def _prepare_log_bin(
+    freq: np.ndarray, bins_per_decade: int = 20
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray]:
+    """Precompute log-frequency bin centres, bin indices, and full-count arrays.
+
+    Returns ``(bin_centers, bin_idx, n_bins, full_cnt, full_populated)`` so a
+    caller binning many spectra on the same frequency grid pays the ``log10``
+    and ``digitize`` cost only once.
+    """
+    log_f = np.log10(freq)
+    f_min, f_max = float(log_f.min()), float(log_f.max())
+    n_bins = max(int((f_max - f_min) * bins_per_decade), 1)
+    bin_edges = np.linspace(f_min, f_max, n_bins + 1)
+    bin_centers = 10.0 ** (0.5 * (bin_edges[:-1] + bin_edges[1:]))
+
+    # Assign each frequency to a 0-indexed bin; clip so the rightmost
+    # value (= f_max = bin_edges[-1]) lands in the last bin rather than
+    # spilling to n_bins.
+    bin_idx = np.clip(np.digitize(log_f, bin_edges[1:]), 0, n_bins - 1)
+    full_cnt = np.bincount(bin_idx, minlength=n_bins).astype(np.float64)
+    full_populated = full_cnt > 0
+    return bin_centers, bin_idx, n_bins, full_cnt, full_populated
+
+
+def _apply_log_bin(
+    plan: tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray],
+    spec: np.ndarray,
+    *,
+    all_finite: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bin *spec* using a precomputed :func:`_prepare_log_bin` plan."""
+    bin_centers, bin_idx, n_bins, full_cnt, full_populated = plan
+    if all_finite:
+        bin_sum = np.bincount(bin_idx, weights=spec, minlength=n_bins)
+        return bin_centers[full_populated], bin_sum[full_populated] / full_cnt[full_populated]
+
+    valid = np.isfinite(spec)
+    if valid.all():
+        bin_sum = np.bincount(bin_idx, weights=spec, minlength=n_bins)
+        return bin_centers[full_populated], bin_sum[full_populated] / full_cnt[full_populated]
+
+    spec_safe = np.where(valid, spec, 0.0)
+    bin_sum = np.bincount(bin_idx, weights=spec_safe, minlength=n_bins)
+    bin_cnt = np.bincount(bin_idx, weights=valid.astype(np.float64), minlength=n_bins)
+    populated = bin_cnt > 0
+    return bin_centers[populated], bin_sum[populated] / bin_cnt[populated]
+
+
 def log_bin(
     freq: np.ndarray, spec: np.ndarray, bins_per_decade: int = 20
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -190,23 +236,5 @@ def log_bin(
     if len(freq) == 0:
         return np.array([]), np.array([])
 
-    log_f = np.log10(freq)
-    f_min, f_max = log_f.min(), log_f.max()
-    n_bins = max(int((f_max - f_min) * bins_per_decade), 1)
-    bin_edges = np.linspace(f_min, f_max, n_bins + 1)
-
-    bin_centers = 10.0 ** (0.5 * (bin_edges[:-1] + bin_edges[1:]))
-
-    # Assign each frequency to a 0-indexed bin; clip so the rightmost
-    # value (= f_max = bin_edges[-1]) lands in the last bin rather than
-    # spilling to n_bins.
-    bin_idx = np.clip(np.digitize(log_f, bin_edges[1:]), 0, n_bins - 1)
-
-    # Vectorised per-bin mean, handling NaN in spec without a Python loop
-    valid = np.isfinite(spec)
-    spec_safe = np.where(valid, spec, 0.0)
-    bin_sum = np.bincount(bin_idx, weights=spec_safe, minlength=n_bins)
-    bin_cnt = np.bincount(bin_idx, weights=valid.astype(float), minlength=n_bins)
-
-    populated = bin_cnt > 0
-    return bin_centers[populated], bin_sum[populated] / bin_cnt[populated]
+    plan = _prepare_log_bin(freq, bins_per_decade)
+    return _apply_log_bin(plan, spec)
