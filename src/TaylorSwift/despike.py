@@ -166,6 +166,70 @@ def despike_quart_filter(
     return cleaned
 
 
+def _ukde_spike_mask(
+    clean_data: np.ndarray,
+    prob_threshold: float,
+    bulk_iqr: float | None,
+    grid_points: int,
+) -> np.ndarray:
+    """Flag low-density outliers in finite 1-D *clean_data* via standardized FFTKDE.
+
+    Standardizing ``(x - median) / sigma_robust`` makes the relative density
+    ratio ``f(x) / max(f)`` strictly shift- and scale-invariant and keeps the
+    Silverman bandwidth ``0.9 * n**(-0.2)`` inside the well-conditioned O(1)
+    regime where ``KDEpy.FFTKDE`` can always solve for kernel support (avoiding
+    root-finding failures when raw ``bw >= ~3989`` on sentinel-contaminated or
+    large-magnitude channels, or ``bw <= ~5e-11`` on small-amplitude signals).
+    """
+    n_clean = len(clean_data)
+    spikes = np.zeros(n_clean, dtype=bool)
+    if n_clean < 4:
+        return spikes
+
+    med = float(np.median(clean_data))
+    q25, q75 = np.percentile(clean_data, [25, 75])
+    with np.errstate(over="ignore", invalid="ignore"):
+        iqr = float(q75 - q25)
+    if not np.isfinite(iqr) or iqr <= 0.0:
+        return spikes
+
+    sigma_robust = iqr / 1.349
+    if not np.isfinite(sigma_robust) or sigma_robust <= 0.0:
+        return spikes
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        if bulk_iqr is None:
+            bulk = clean_data
+        else:
+            half_width = bulk_iqr * iqr
+            bulk = (
+                clean_data
+                if not np.isfinite(half_width)
+                else clean_data[np.abs(clean_data - med) <= half_width]
+            )
+        z_bulk = (bulk - med) / sigma_robust
+        z_clean = (clean_data - med) / sigma_robust
+
+    z_bulk = z_bulk[np.isfinite(z_bulk)]
+    if len(z_bulk) < 4:
+        return spikes
+    with np.errstate(over="ignore", invalid="ignore"):
+        z_span = float(z_bulk.max() - z_bulk.min())
+    if not np.isfinite(z_span):
+        return spikes
+
+    bw_z = float(0.9 * n_clean ** (-0.2))
+    x_grid, y_grid = FFTKDE(kernel="gaussian", bw=bw_z).fit(z_bulk).evaluate(
+        grid_points
+    )
+    peak = float(y_grid.max())
+    if peak <= 0.0:
+        return spikes
+
+    densities = np.interp(z_clean, x_grid, y_grid, left=0.0, right=0.0)
+    return densities < (prob_threshold * peak)
+
+
 def ukde_despike(series, prob_threshold=1e-4, max_iter=10):
     """
     Despike a time series using the iterative UKDE-Hybrid method.
@@ -226,57 +290,28 @@ def ukde_despike(series, prob_threshold=1e-4, max_iter=10):
     iter_count = 0
 
     while iter_count < max_iter:
-        clean_indices = ~np.isnan(data)
-        n_clean = int(np.sum(clean_indices))
-        if n_clean < 4:
-            break
-
+        clean_indices = np.isfinite(data)
         clean_data = data[clean_indices]
-
-        # --- Robust scale and bandwidth ---
-        # Use IQR-normalised Silverman bandwidth so that outliers do not
-        # inflate the bandwidth and become invisible in the KDE tails.
-        med = np.median(clean_data)
-        q25, q75 = np.percentile(clean_data, [25, 75])
-        iqr = q75 - q25
-        if iqr <= 0:
-            break
-        sigma_robust = iqr / 1.349
-        bw = 0.9 * sigma_robust * n_clean ** (-0.2)
-
-        # --- Fit KDE on bulk data only ---
-        # Exclude candidate spikes (> 4 IQR from median) from the KDE fit so
-        # that a small number of extreme values cannot distort the density
-        # estimate for the main population.
-        bulk_mask = (clean_data >= med - 4.0 * iqr) & (clean_data <= med + 4.0 * iqr)
-        bulk = clean_data[bulk_mask]
-        if len(bulk) < 4:
+        if len(clean_data) < 4:
             break
 
-        x_grid, y_grid = FFTKDE(kernel="gaussian", bw=bw).fit(bulk).evaluate(2**10)
-        peak = y_grid.max()
-        if peak <= 0:
-            break
-
-        # Evaluate at *all* clean samples; points outside the KDE grid get
-        # fill_value=0 — ensuring extreme outliers are always flagged.
-        f_density = interp1d(
-            x_grid, y_grid, kind="linear", fill_value=0.0, bounds_error=False
+        spikes_clean = _ukde_spike_mask(
+            clean_data,
+            prob_threshold=prob_threshold,
+            bulk_iqr=4.0,
+            grid_points=2**10,
         )
-        densities = np.zeros(n)
-        densities[clean_indices] = f_density(clean_data)
-
-        # Flag samples whose normalised density is below the threshold
-        spikes = (densities < (prob_threshold * peak)) & clean_indices
-
-        if not np.any(spikes):
+        if not np.any(spikes_clean):
             break  # Convergence reached
+
+        spikes = np.zeros(n, dtype=bool)
+        spikes[clean_indices] = spikes_clean
 
         # Replace spikes with NaN, then linearly interpolate so the next
         # pass operates on a smooth, spike-free signal
         data[spikes] = np.nan
         idx = np.arange(n)
-        valid = ~np.isnan(data)
+        valid = np.isfinite(data)
         if valid.sum() < 2:
             break
         interp_func = interp1d(
@@ -338,24 +373,12 @@ def polars_ukde_despike(
         clean_data = data[finite]
         spikes = np.zeros(len(data), dtype=bool)
         if len(clean_data) >= 4:
-            med = np.median(clean_data)
-            q25, q75 = np.percentile(clean_data, [25, 75])
-            iqr = q75 - q25
-            if iqr > 0:
-                bw = 0.9 * (iqr / 1.349) * len(clean_data) ** (-0.2)
-                bulk = clean_data if bulk_iqr is None else clean_data[
-                    np.abs(clean_data - med) <= bulk_iqr * iqr
-                ]
-                if len(bulk) >= 4:
-                    x_grid, y_grid = FFTKDE(kernel="gaussian", bw=bw).fit(
-                        bulk
-                    ).evaluate(2**12)
-                    peak = y_grid.max()
-                    if peak > 0:
-                        densities = np.interp(
-                            clean_data, x_grid, y_grid, left=0.0, right=0.0
-                        )
-                        spikes[finite] = densities < prob_threshold * peak
+            spikes[finite] = _ukde_spike_mask(
+                clean_data,
+                prob_threshold=prob_threshold,
+                bulk_iqr=bulk_iqr,
+                grid_points=2**12,
+            )
         values = values.set(pl.Series(spikes), None).interpolate()
         if not spikes.any():
             break

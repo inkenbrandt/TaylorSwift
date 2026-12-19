@@ -110,16 +110,24 @@ def read_toa5(
     """
     filepath = Path(filepath)
 
-    # --- Parse the four-line header (plain Python I/O) ---------------------
-    with open(filepath) as fh:
-        meta_line = fh.readline().strip().strip('"')
-        col_line  = fh.readline()
-        unit_line = fh.readline()
-        _agg_line = fh.readline()   # aggregation row — not stored
+    # --- Parse the four-line header (binary-safe peek first) ---------------
+    with open(filepath, 'rb') as fh:
+        raw_header = [fh.readline() for _ in range(4)]
+
+    header_lines = [ln.decode('utf-8', errors='replace') for ln in raw_header]
+    meta_line = header_lines[0].strip().strip('"') if header_lines else ''
+    col_line  = header_lines[1] if len(header_lines) > 1 else ''
+    unit_line = header_lines[2] if len(header_lines) > 2 else ''
 
     meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
+    file_type = meta_parts[0] if len(meta_parts) > 0 else ''
+    if file_type.upper() in {'TOB1', 'TOB2', 'TOB3'}:
+        raise ValueError(
+            f"Unsupported Campbell Scientific binary format {file_type!r} in "
+            f"{filepath.name}; read_toa5 expects ASCII TOA5 files."
+        )
     metadata: dict[str, str | dict[str, str]] = {
-        'file_type':    meta_parts[0] if len(meta_parts) > 0 else '',
+        'file_type':    file_type,
         'station_id':   meta_parts[1] if len(meta_parts) > 1 else '',
         'logger_model': meta_parts[2] if len(meta_parts) > 2 else '',
         'serial':       meta_parts[3] if len(meta_parts) > 3 else '',
@@ -246,11 +254,21 @@ def scan_toa5_directory(
     file_info = []
     for fp in files:
         try:
-            # Quick peek: grab first data line for timestamp range
-            with open(fp) as fh:
-                for _ in range(4):
-                    fh.readline()
-                first_line = fh.readline().strip()
+            # Quick peek: grab header & first data line in binary mode so
+            # TOB1/TOB3 files yield a clear message instead of a codec error.
+            with open(fp, 'rb') as fh:
+                raw_hdr = [fh.readline() for _ in range(5)]
+            meta_line = raw_hdr[0].decode('utf-8', errors='replace').strip()
+            meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
+            if meta_parts and meta_parts[0].upper() in {'TOB1', 'TOB2', 'TOB3'}:
+                raise ValueError(
+                    f"Unsupported Campbell binary format {meta_parts[0]!r}"
+                )
+            first_line = (
+                raw_hdr[4].decode('utf-8', errors='replace').strip()
+                if len(raw_hdr) > 4
+                else ''
+            )
 
             if not first_line:
                 continue
@@ -275,11 +293,6 @@ def scan_toa5_directory(
                         last_ts = _parse_toa5_timestamp(lines[-1].split(',')[0])
                     except Exception:
                         pass
-
-            # Metadata from header row
-            with open(fp) as fh:
-                meta_line = fh.readline().strip()
-            meta_parts = [s.strip().strip('"') for s in meta_line.split(',')]
 
             file_info.append({
                 'path':            fp,

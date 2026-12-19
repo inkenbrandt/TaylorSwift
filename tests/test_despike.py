@@ -17,6 +17,7 @@ from TaylorSwift.despike import (
     polars_ukde_despike,
     rolling_sigma_filter,
     spike_detection,
+    ukde_despike,
 )
 
 
@@ -78,6 +79,41 @@ class TestPolarsUKDE:
     def test_invalid_options(self, options):
         with pytest.raises(ValueError):
             despike_dataframe(pl.DataFrame({"x": [1, 2, 3]}), ["x"], **options)
+
+    def test_sentinel_skewed_and_extreme_scales_do_not_fail_kde_support(self):
+        """Regression test for US-UTG startup hours (-99999 sentinels) and extreme scales."""
+        rng = np.random.default_rng(123)
+        # Bimodal sentinel-dominated startup window (84 x -99999.0, 14 x ~-1.51 -> IQR ~ 1e5)
+        startup = np.concatenate([np.full(84, -99999.0), rng.normal(-1.51, 0.05, 14)])
+        df_startup = pl.DataFrame({"Ux": startup})
+        out_pl = despike_dataframe(df_startup, ["Ux"], max_iter=3)
+        out_np = ukde_despike(startup, max_iter=3)
+        assert len(out_pl) == len(startup)
+        assert np.all(np.isfinite(out_pl["Ux"].to_numpy()))
+        assert np.all(np.isfinite(out_np))
+
+        # Scale & shift invariance across tiny (1e-15) and huge (1e9) amplitudes
+        base = rng.normal(0.0, 1.0, 1000)
+        base[250] = 40.0
+        ref_pl = despike_dataframe(pl.DataFrame({"x": base}), ["x"], max_iter=2)["x"].to_numpy()
+        ref_np = ukde_despike(base, max_iter=2)
+        for scale, offset in [(1e-15, 0.0), (1e9, 0.0), (10.0, 1e9)]:
+            transformed = scale * base + offset
+            got_pl = despike_dataframe(
+                pl.DataFrame({"x": transformed}), ["x"], max_iter=2
+            )["x"].to_numpy()
+            got_np = ukde_despike(transformed, max_iter=2)
+            np.testing.assert_allclose(got_pl, scale * ref_pl + offset, rtol=1e-10)
+            np.testing.assert_allclose(got_np, scale * ref_np + offset, rtol=1e-10)
+
+    def test_ukde_despike_handles_infinities(self):
+        rng = np.random.default_rng(9)
+        x = rng.normal(5.0, 0.5, 200)
+        x[40] = np.inf
+        x[120] = 50.0
+        cleaned = ukde_despike(x, max_iter=2)
+        assert np.all(np.isfinite(cleaned))
+        assert abs(cleaned[120] - 5.0) < 3.0
 
 
 def _reference_spike_detection(data, window_size=100, z_threshold=4.0):

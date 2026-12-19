@@ -151,6 +151,19 @@ class TestReadToa5:
         df, _ = read_toa5(str(toa5_file))
         assert len(df) > 0
 
+    def test_tob3_binary_rejected_with_clear_error(self, tmp_path):
+        tob3 = tmp_path / "25415_Time_Series_0.dat"
+        tob3.write_bytes(
+            b'"TOB3","25415","CR6","25415","CR6.Std.14.01","CPU:Green_River.cr6"\r\n'
+            b'"Time_Series","100 MSEC","72","950400","61885","Sec100Usec"\r\n'
+            b'"Ux","Uy","Uz","T_SONIC"\r\n'
+            b'"m s-1","m s-1","m s-1","deg C"\r\n'
+            b'\x81\x8d\x9d\xff\x00\xfe\x81\x90' * 1024
+        )
+        with pytest.raises(ValueError, match="TOB3"):
+            read_toa5(tob3)
+        assert scan_toa5_directory(tmp_path, pattern="*.dat") == []
+
 
 # ---------------------------------------------------------------------------
 # scan_toa5_directory
