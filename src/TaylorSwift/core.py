@@ -32,6 +32,7 @@ from .cospectra import (
     _scale_one_sided,
 )
 from .cospectra import log_bin as log_bin
+from .covariance import calc_max_covariance
 from .results import SpectralResult
 from .rotations import rotate_wind
 from .screening import ScreeningConfig, vickers_mahrt_screen
@@ -54,6 +55,22 @@ def _validate_bins(bins_per_decade):
 def _detrend_linear(arr: np.ndarray) -> np.ndarray:
     """NaN-safe linear detrend of a 1-D array."""
     return detrend_linear(arr)
+
+
+def _shift_zero_padded(arr: np.ndarray, lag_k: int) -> np.ndarray:
+    """Align scalar fluctuations ``s`` with ``w`` for lag ``k`` maximizing ``cov(w[t+k], s[t])``."""
+    if lag_k == 0:
+        return arr
+    n = len(arr)
+    out = np.zeros(n, dtype=np.float64)
+    if lag_k > 0:
+        # w[lag_k:] pairs with arr[:n - lag_k] -> place arr[:n - lag_k] at out[lag_k:]
+        out[lag_k:] = arr[: n - lag_k]
+    else:
+        k = -lag_k
+        # w[:n - k] pairs with arr[k:] -> place arr[k:] at out[:n - k]
+        out[: n - k] = arr[k:]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +255,27 @@ def process_interval(
         cov_wv = float(np.nanmean(w_p * v_p))
         res.cov_wCO2 = float(np.nanmean(w_p * c_p))
         res.cov_wH2O = float(np.nanmean(w_p * q_p))
+
+    # Optional scalar cross-covariance lag optimization (aligns both cov and cospectrum)
+    lag_samples = int(round(config.max_lag_seconds * fs)) if config.max_lag_seconds > 0 else 0
+    if lag_samples >= 1 and N > 2:
+        max_k = min(lag_samples, N - 2)
+        if valid_channels["co2"]:
+            best_c = calc_max_covariance(w_p, detrended[4], lag=max_k)
+            if best_c:
+                k_c, cov_c = best_c[0]
+                res.qc_flags["lag_samples_co2"] = int(k_c)
+                if np.isfinite(cov_c):
+                    detrended[4] = _shift_zero_padded(detrended[4], int(k_c))
+                    res.cov_wCO2 = float(np.dot(detrended[4], w_p) / max(1, N - abs(int(k_c))))
+        if valid_channels["h2o"]:
+            best_q = calc_max_covariance(w_p, detrended[5], lag=max_k)
+            if best_q:
+                k_q, cov_q = best_q[0]
+                res.qc_flags["lag_samples_h2o"] = int(k_q)
+                if np.isfinite(cov_q):
+                    detrended[5] = _shift_zero_padded(detrended[5], int(k_q))
+                    res.cov_wH2O = float(np.dot(detrended[5], w_p) / max(1, N - abs(int(k_q))))
 
     T_K = res.T_mean + T_ZERO_C  # approximate potential temperature
     res.ustar = float((res.cov_wu**2 + cov_wv**2) ** 0.25)

@@ -54,6 +54,14 @@ import numpy as np
 import polars as pl
 
 from .constants import CP_DRY_AIR, MOLAR_MASS, R_SPECIFIC, T_ZERO_C
+from .thermo import (
+    calc_E,
+    calc_Q,
+    calc_Tsa_sonic_temp,
+    convert_KtoC,
+    latent_heat_to_et,
+    latent_heat_vaporization,
+)
 from .transfer_functions import (
     _SCALAR_FLUXES,
     _sensor_tau_for_flux,
@@ -436,7 +444,16 @@ _OWNED_CORRECTION_KEYS: frozenset[str] = frozenset(
             ("cov_", "_deconvolved"),
         )
     }
-    | {"H_corrected", "H_deconvolved"}
+    | {
+        "H_corrected",
+        "H_deconvolved",
+        "H_true",
+        "H_true_schotanus_applied",
+        "Ta_sonic_adj_C",
+        "rho_cp",
+        "LE",
+        "ET",
+    }
 )
 
 
@@ -638,48 +655,149 @@ def apply_spectral_corrections(
                 else np.full_like(corrected, np.nan)
             )
 
-        # Same fixed volumetric heat capacity as core.process_interval.
+        # Same fixed volumetric heat capacity as core.process_interval (sonic buoyancy).
         flags["H_corrected"] = flags["cov_wT_corrected"] * 1200.0
         flags["H_deconvolved"] = flags["cov_wT_deconvolved"] * 1200.0
+
+        # Resolve barometric pressure [kPa] (measured in [50, 115] kPa, else fallback).
+        if res.P_mean is None or not np.isfinite(res.P_mean):
+            p_eff = site_config.elevation_pressure_kpa
+            p_source = (
+                "elevation_fallback"
+                if site_config.elevation is not None
+                else "standard_atmosphere_fallback"
+            )
+            p_valid = True
+        else:
+            p_eff = float(res.P_mean)
+            p_source = "measured"
+            p_valid = 50.0 <= p_eff <= 115.0
+
+        # Thermodynamic air properties and elevation-adjusted sensible heat H_true.
+        moist_thermo: tuple[float, float, float, float, float, float] | None = None
+        if res.T_mean is not None and np.isfinite(res.T_mean):
+            ts_k = float(res.T_mean) + T_ZERO_C
+            if ts_k > 0.0 and p_valid:
+                p_pa = p_eff * 1000.0
+                if (
+                    res.h2o_mean is not None
+                    and np.isfinite(res.h2o_mean)
+                    and 0.0 <= res.h2o_mean <= 60.0
+                ):
+                    pv = float(res.h2o_mean) * 1e-3
+                    ta_k = float(calc_Tsa_sonic_temp(ts_k, p_pa, pv))
+                    if ta_k > 0.0:
+                        e_pa = float(calc_E(pv, ta_k))
+                        pd_air = (p_pa - e_pa) / (R_SPECIFIC["dry_air"] * ta_k)
+                        if pd_air > 0.0:
+                            ta_c = float(convert_KtoC(ta_k))
+                            q_spec = float(calc_Q(p_pa, e_pa))
+                            cp_moist = CP_DRY_AIR * (1.0 + 0.84 * q_spec)
+                            rho_moist = pd_air + pv
+                            flags["Ta_sonic_adj_C"] = ta_c
+                            flags["rho_cp"] = float(rho_moist * cp_moist)
+                            moist_thermo = (ta_k, ta_c, pv, cp_moist, pd_air, rho_moist)
+                if "rho_cp" not in flags:
+                    rho_dry = p_pa / (R_SPECIFIC["dry_air"] * ts_k)
+                    flags["rho_cp"] = float(rho_dry * CP_DRY_AIR)
+                if np.isfinite(flags["cov_wT_corrected"]):
+                    flags["H_true"] = float(flags["rho_cp"] * flags["cov_wT_corrected"])
+                    flags["H_true_schotanus_applied"] = False
+
         flags["wpl_status"] = "disabled"
         flags["wpl_pressure_source"] = "not_used"
         flags["wpl_missing_prerequisites"] = ""
         if apply_wpl and instrument.irga_type != "open_path":
             flags["wpl_status"] = "not_applicable"
         elif apply_wpl:
-            prerequisites = {
-                "co2_mean": res.co2_mean, "h2o_mean": res.h2o_mean,
-                "T_mean": res.T_mean, "cov_wCO2_corrected": flags["cov_wCO2_corrected"],
+            all_prereqs = {
+                "co2_mean": res.co2_mean,
+                "h2o_mean": res.h2o_mean,
+                "T_mean": res.T_mean,
+                "cov_wCO2_corrected": flags["cov_wCO2_corrected"],
                 "cov_wH2O_corrected": flags["cov_wH2O_corrected"],
                 "H_corrected": flags["H_corrected"],
             }
-            missing = [k for k, v in prerequisites.items() if v is None or not np.isfinite(v)]
-            if missing:
+            h2o_prereqs = {
+                "h2o_mean": res.h2o_mean,
+                "T_mean": res.T_mean,
+                "cov_wH2O_corrected": flags["cov_wH2O_corrected"],
+                "H_corrected": flags["H_corrected"],
+            }
+            co2_prereqs = {
+                "co2_mean": res.co2_mean,
+                "cov_wCO2_corrected": flags["cov_wCO2_corrected"],
+            }
+            missing_all = [
+                k for k, v in all_prereqs.items() if v is None or not np.isfinite(v)
+            ]
+            missing_h2o = [
+                k for k, v in h2o_prereqs.items() if v is None or not np.isfinite(v)
+            ]
+            missing_co2 = [
+                k for k, v in co2_prereqs.items() if v is None or not np.isfinite(v)
+            ]
+            if missing_h2o:
                 flags["wpl_status"] = "missing_prerequisites"
-                flags["wpl_missing_prerequisites"] = ",".join(missing)
+                flags["wpl_missing_prerequisites"] = ",".join(missing_all)
             else:
-                pressure = res.P_mean
-                if pressure is None or not np.isfinite(pressure):
-                    pressure = 101.3
-                    flags["wpl_pressure_source"] = "standard_atmosphere_fallback"
-                else:
-                    flags["wpl_pressure_source"] = "measured"
-                flags["wpl_pressure_kpa"] = pressure
-                if (res.T_mean + T_ZERO_C <= 0 or pressure <= 0
-                        or res.h2o_mean < 0 or res.co2_mean < 0
-                        or pressure * 1000 / (R_SPECIFIC["dry_air"] * (res.T_mean + T_ZERO_C))
-                        <= res.h2o_mean * 1e-3):
+                flags["wpl_pressure_source"] = p_source
+                flags["wpl_pressure_kpa"] = p_eff
+                flags["wpl_missing_prerequisites"] = ",".join(missing_co2)
+                co2_invalid = (not missing_co2) and (res.co2_mean < 0)
+                if (
+                    res.T_mean + T_ZERO_C <= 0
+                    or not p_valid
+                    or res.h2o_mean < 0
+                    or res.h2o_mean > 60.0
+                    or co2_invalid
+                    or p_eff * 1000.0 / (R_SPECIFIC["dry_air"] * (res.T_mean + T_ZERO_C))
+                    <= res.h2o_mean * 1e-3
+                ):
                     flags["wpl_status"] = "invalid_prerequisites"
                 else:
+                    fc_in = 0.0 if missing_co2 else flags["cov_wCO2_corrected"]
+                    co2_in = 0.0 if missing_co2 else res.co2_mean
                     wpl = wpl_correction(
-                        flags["cov_wCO2_corrected"], flags["cov_wH2O_corrected"],
-                        flags["H_corrected"], res.T_mean, pressure, res.co2_mean, res.h2o_mean,
+                        fc_in,
+                        flags["cov_wH2O_corrected"],
+                        flags["H_corrected"],
+                        res.T_mean,
+                        p_eff,
+                        co2_in,
+                        res.h2o_mean,
                     )
-                    flags["wpl_status"] = "applied"
-                    flags["wpl_Fc"] = wpl["Fc_wpl"]
                     flags["wpl_Fe"] = wpl["Fe_wpl"]
-                    flags["wpl_Fc_correction"] = wpl["Fc_correction"]
                     flags["wpl_Fe_correction"] = wpl["Fe_correction"]
+                    if not missing_co2:
+                        flags["wpl_status"] = "applied"
+                        flags["wpl_Fc"] = wpl["Fc_wpl"]
+                        flags["wpl_Fc_correction"] = wpl["Fc_correction"]
+                    else:
+                        flags["wpl_status"] = "applied_h2o_only"
+
+                    if moist_thermo is not None:
+                        ta_k, ta_c, pv, cp_moist, pd_air, rho_moist = moist_thermo
+                        lamb = float(latent_heat_vaporization(ta_k))
+                        le_val = float(
+                            webb_pearman_leuning(
+                                lamb=lamb,
+                                Tsa=ta_k,
+                                pVavg=pv,
+                                Uz_Ta=flags["cov_wT_corrected"],
+                                Uz_pV=flags["cov_wH2O_corrected"] * 1e-3,
+                                p=rho_moist,
+                                Cp=cp_moist,
+                                pD=pd_air,
+                            )
+                        )
+                        flags["LE"] = le_val
+                        flags["ET"] = float(latent_heat_to_et(le_val, ta_c))
+                        flags["H_true"] = float(
+                            rho_moist * cp_moist * flags["cov_wT_corrected"]
+                            - 0.07 * le_val
+                        )
+                        flags["H_true_schotanus_applied"] = True
 
         if verbose:
             ts = res.timestamp_start
@@ -739,9 +857,40 @@ def enrich_results_with_means(
         df = df.sort("TIMESTAMP")
 
     ts = df["TIMESTAMP"].to_numpy()
-    co2_col = df["CO2_density"] if "CO2_density" in df.columns else None
-    h2o_col = df["H2O_density"] if "H2O_density" in df.columns else None
-    pa_col = df["PA"] if "PA" in df.columns else None
+    co2_col = (
+        df.select(
+            pl.when(
+                pl.col("CO2_density").cast(pl.Float64, strict=False).is_between(0.0, 5000.0)
+            )
+            .then(pl.col("CO2_density").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("CO2_density")
+        )["CO2_density"]
+        if "CO2_density" in df.columns
+        else None
+    )
+    h2o_col = (
+        df.select(
+            pl.when(
+                pl.col("H2O_density").cast(pl.Float64, strict=False).is_between(0.0, 60.0)
+            )
+            .then(pl.col("H2O_density").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("H2O_density")
+        )["H2O_density"]
+        if "H2O_density" in df.columns
+        else None
+    )
+    pa_col = (
+        df.select(
+            pl.when(pl.col("PA").cast(pl.Float64, strict=False).is_between(50.0, 115.0))
+            .then(pl.col("PA").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("PA")
+        )["PA"]
+        if "PA" in df.columns
+        else None
+    )
 
     valid_results = [
         res for res in results

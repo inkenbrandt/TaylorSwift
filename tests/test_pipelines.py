@@ -58,3 +58,22 @@ class TestComputeFluxes:
         assert 0.0 <= result["direction"] <= 360.0
         assert result["Ustr"] >= 0.0
         assert -100.0 < result["Ta"] < 60.0  # deg C
+
+    def test_coupled_schotanus_not_double_counted(self):
+        """When Uz-pV is positive and Uz-Ts is zero, H should equal -0.07 * lambdaE."""
+        rng = np.random.default_rng(123)
+        n = 4000
+        Uz = rng.normal(0.0, 0.2, n)
+        Ts = np.full(n, 298.15)  # zero sonic temperature fluctuations -> Uz-Ts == 0
+        pV = 0.012 + 5e-4 * Uz
+        Pr = np.full(n, 85_000.0)
+        E = thermo.calc_E(pV, Ts)
+        Q = thermo.calc_Q(Pr, E)
+        Tsa = thermo.calc_Tsa(Ts, Q)
+        Sd = thermo.calc_Q(Pr, thermo.calc_Es(Tsa)) - Q
+        df = pd.DataFrame(
+            {"Ux": np.full(n, 3.0), "Uy": np.zeros(n), "Uz": Uz, "Ts": Ts, "pV": pV, "Pr": Pr, "E": E, "Q": Q, "Tsa": Tsa, "Sd": Sd}
+        )
+        res = _compute_fluxes(df, FluxConfig(lag=0))
+        assert res["lambdaE"] > 50.0
+        assert res["H"] == pytest.approx(-0.07 * res["lambdaE"], rel=1e-6)

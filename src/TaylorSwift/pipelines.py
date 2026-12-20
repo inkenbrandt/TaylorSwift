@@ -189,8 +189,9 @@ def _compute_fluxes(df: pd.DataFrame, config: FluxConfig) -> pd.Series:
     pD = (Pr_mean - E_mean) / (config.Rd * Tsa)
     p_rho = pD + pV_mean
 
-    # 6. Sensible-heat kinematic flux corrected for latent-heat contribution.
-    Uz_Ta = covar["Uz-Ts"] - 0.07 * lamb * covar["Uz-pV"] / (p_rho * Cp)
+    # 6. First-pass sensible-heat kinematic flux for stability iteration.
+    Uz_Ts_raw = covar["Uz-Ts"]
+    Uz_Ta_init = Uz_Ts_raw - 0.07 * lamb * covar["Uz-pV"] / (p_rho * Cp)
 
     # 7. Dew point, VPD, Clausius-Clapeyron slope.
     Td = thermo.calc_Td_dewpoint(E_mean)
@@ -216,7 +217,7 @@ def _compute_fluxes(df: pd.DataFrame, config: FluxConfig) -> pd.Series:
     tauETs = np.sqrt((0.1 / (8.4 * UMean)) ** 2)
     tauEMom = np.sqrt((0.1 / (5.7 * UMean)) ** 2 + (0.1 / (2.8 * UMean)) ** 2)
 
-    L = _calc_L(Ustr, Tsa, Uz_Ta, config.g, config.von_karman)
+    L = _calc_L(Ustr, Tsa, Uz_Ta_init, config.g, config.von_karman)
     alpha, X = massman_alpha_x(config.UHeight, L)
     fX = X * UMean / config.UHeight
     B_par = 2.0 * np.pi * fX * tauB
@@ -228,10 +229,8 @@ def _compute_fluxes(df: pd.DataFrame, config: FluxConfig) -> pd.Series:
         Uxy_Uz /= Mom_corr
         Ustr = float(np.sqrt(Uxy_Uz)) if Uxy_Uz > 0 else Ustr
 
-    # Recompute L with first-pass-corrected Uz_Ta.
-    Uz_Ta_cor = Uz_Ta / Ts_corr if Ts_corr > 0 else Uz_Ta
-    L = _calc_L(Ustr, Tsa, Uz_Ta_cor, config.g, config.von_karman)
-
+    # Spectrally corrected sonic temperature covariance (passed to coupled WPL).
+    Uz_Ts_cor = Uz_Ts_raw / Ts_corr if Ts_corr > 0 else Uz_Ts_raw
     covar["Uz-pV"] = covar["Uz-pV"] / KH_corr if KH_corr > 0 else covar["Uz-pV"]
     covar["Uz-Sd"] = covar["Uz-Sd"] / KH_corr if KH_corr > 0 else covar["Uz-Sd"]
     exchange = ((p_rho * Cp) / (S + Cp / lamb)) * covar["Uz-Sd"]
@@ -239,20 +238,24 @@ def _compute_fluxes(df: pd.DataFrame, config: FluxConfig) -> pd.Series:
     # 10. KH-20 oxygen correction (safe for IRGASON: Kw=1, Ko=-0.0045 ~
     #     negligible). Applied only when the caller flagged KH-20 hardware.
     if getattr(config, "apply_kh20_oxygen", False):
-        covar["Uz-pV"] += _correct_kh20_oxygen(Uz_Ta_cor, Pr_mean, Tsa, config)
+        Uz_Ta_approx = Uz_Ts_cor - 0.07 * lamb * covar["Uz-pV"] / (p_rho * Cp)
+        covar["Uz-pV"] += _correct_kh20_oxygen(Uz_Ta_approx, Pr_mean, Tsa, config)
 
-    # 11. Fluxes.
-    H = p_rho * Cp * Uz_Ta_cor
+    # 11. Coupled WPL + Schotanus fluxes (webb_pearman_leuning solves the 0.07*LE
+    #     sonic-humidity cross-term directly from sonic covariance Uz_Ts_cor).
     lambdaE = webb_pearman_leuning(
         lamb=lamb,
         Tsa=Tsa,
         pVavg=pV_mean,
-        Uz_Ta=Uz_Ta_cor,
+        Uz_Ta=Uz_Ts_cor,
         Uz_pV=covar["Uz-pV"],
         p=p_rho,
         Cp=Cp,
         pD=pD,
     )
+    H = p_rho * Cp * Uz_Ts_cor - 0.07 * lambdaE
+    Uz_Ta_cor = H / (p_rho * Cp)
+    L = _calc_L(Ustr, Tsa, Uz_Ta_cor, config.g, config.von_karman)
 
     Tsa_C = thermo.convert_KtoC(Tsa)
     Td_C = thermo.convert_KtoC(Td)

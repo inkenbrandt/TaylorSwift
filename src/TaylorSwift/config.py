@@ -121,8 +121,10 @@ class SiteConfig:
     z0: float | None = None  # roughness length [m]     (default: 0.1 * z_canopy)
     latitude: float = 0.0  # site latitude [deg]
     longitude: float = 0.0  # site longitude [deg]
+    elevation: float | None = None  # site elevation above sea level [m]
     sampling_freq: float = 20.0  # Hz
     averaging_period: float = 30.0  # minutes
+    max_lag_seconds: float = 0.0  # scalar cross-covariance lag search window [s]
 
     # --- Sonic anemometer ---
     sonic_path_length: float = 0.10  # sonic path length [m]
@@ -193,10 +195,15 @@ class SiteConfig:
             "tau_co2",
             "tau_h2o",
             "max_gap_seconds",
+            "max_lag_seconds",
         ):
             value = getattr(self, name)
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.elevation is not None and (
+            not np.isfinite(self.elevation) or not -500.0 <= self.elevation <= 9000.0
+        ):
+            raise ValueError("elevation must be finite and in [-500, 9000] m")
         if not np.isfinite(self.z_eff) or self.z_eff <= 0:
             raise ValueError("effective measurement height must be finite and positive")
         if self.endpoint_policy not in ("reject", "nearest"):
@@ -211,6 +218,14 @@ class SiteConfig:
     def z_eff(self) -> float:
         """Effective measurement height above displacement height."""
         return self.z_measurement - self.d  # type: ignore
+
+    @property
+    def elevation_pressure_kpa(self) -> float:
+        """Barometric pressure [kPa] from site elevation, or 101.3 kPa if unset."""
+        if self.elevation is None:
+            return 101.3
+        elev = max(0.0, float(self.elevation))
+        return round(101.325 * (1.0 - 2.25577e-5 * elev) ** 5.25588, 3)
 
 
 # Backward-compatible alias: instrument parameters are represented by SiteConfig.

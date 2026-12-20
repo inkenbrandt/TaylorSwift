@@ -409,14 +409,30 @@ def test_correction_contract(spectral_result_stub, low, high, method, wpl, missi
     assert res.H == raw.H
     for suffix in ("corrected", "deconvolved"):
         assert res.qc_flags[f"H_{suffix}"] == pytest.approx(1200 * res.qc_flags[f"cov_wT_{suffix}"])
-    assert res.qc_flags["wpl_status"] == ("disabled" if not wpl else "missing_prerequisites" if missing else "applied")
-    if wpl and not missing:
+    assert res.qc_flags["wpl_status"] == (
+        "disabled" if not wpl else "applied_h2o_only" if missing else "applied"
+    )
+    if wpl:
         assert res.qc_flags["wpl_pressure_source"] == "standard_atmosphere_fallback"
-        expected_wpl = wpl_correction(res.qc_flags["cov_wCO2_corrected"],
-                                      res.qc_flags["cov_wH2O_corrected"],
-                                      res.qc_flags["H_corrected"], 20, 101.3, 400, 10)
-        assert res.qc_flags["wpl_Fc"] == pytest.approx(expected_wpl["Fc_wpl"])
+        expected_wpl = wpl_correction(
+            0.0 if missing else res.qc_flags["cov_wCO2_corrected"],
+            res.qc_flags["cov_wH2O_corrected"],
+            res.qc_flags["H_corrected"],
+            20,
+            101.3,
+            0.0 if missing else 400,
+            10,
+        )
         assert res.qc_flags["wpl_Fe"] == pytest.approx(expected_wpl["Fe_wpl"])
+        assert np.isfinite(res.qc_flags["LE"])
+        assert np.isfinite(res.qc_flags["ET"])
+        assert np.isfinite(res.qc_flags["H_true"])
+        assert res.qc_flags["H_true_schotanus_applied"] is True
+        if not missing:
+            assert res.qc_flags["wpl_Fc"] == pytest.approx(expected_wpl["Fc_wpl"])
+        else:
+            assert "wpl_Fc" not in res.qc_flags
+            assert res.qc_flags["wpl_missing_prerequisites"] == "co2_mean"
     once = deepcopy(res)
     apply_spectral_corrections([res], site, instrument, **kwargs)
     for key, value in once.corrected_spectra.items():
@@ -484,6 +500,7 @@ def test_independent_transfer_switches():
     ("h2o_mean", np.nan, "missing_prerequisites"),
     ("T_mean", -274, "invalid_prerequisites"),
     ("P_mean", -1, "invalid_prerequisites"),
+    ("P_mean", 1e30, "invalid_prerequisites"),
 ])
 def test_wpl_invalid_inputs(spectral_result_stub, field, value, status):
     res = spectral_result_stub
@@ -501,3 +518,64 @@ def test_zero_spectrum_normalization(spectral_result_stub):
     assert res.qc_flags["cov_wT_deconvolved"] == 0
     assert np.all(np.isnan(res.corrected_spectra["ncosp_wT"]))
     np.testing.assert_array_equal(res.corrected_spectra["ogive_wT"], np.zeros_like(res.freq))
+
+
+def test_elevation_pressure_and_coupled_le_et_h_true(spectral_result_stub):
+    from copy import deepcopy
+
+    from TaylorSwift.thermo import convert_CtoK, latent_heat_vaporization
+
+    res_sea = deepcopy(spectral_result_stub)
+    res_utah = deepcopy(spectral_result_stub)
+    for r in (res_sea, res_utah):
+        r.T_mean = 25.0
+        r.h2o_mean = 8.0
+        r.co2_mean = np.nan  # KH-20 or missing CO2 should still compute LE, ET, H_true
+        r.P_mean = np.nan
+        r.cov_wT = 0.20
+        r.cov_wH2O = 0.08
+
+    apply_spectral_corrections([res_sea], SiteConfig(), InstrumentConfig())
+    site_utah = SiteConfig(elevation=1682.0)
+    apply_spectral_corrections([res_utah], site_utah, InstrumentConfig())
+
+    assert res_utah.qc_flags["wpl_status"] == "applied_h2o_only"
+    assert res_utah.qc_flags["wpl_pressure_source"] == "elevation_fallback"
+    assert res_utah.qc_flags["wpl_pressure_kpa"] == pytest.approx(82.685, abs=0.01)
+
+    # At 1682 m (~82.7 kPa), actual rho*Cp (~960 J/m3/K) is ~20% below fixed 1200
+    assert res_utah.qc_flags["H_true"] < res_sea.qc_flags["H_true"]
+    assert res_utah.qc_flags["H_true"] < 0.85 * res_utah.qc_flags["H_corrected"]
+    assert res_utah.qc_flags["H_true"] == pytest.approx(
+        res_utah.qc_flags["rho_cp"] * res_utah.qc_flags["cov_wT_corrected"]
+        - 0.07 * res_utah.qc_flags["LE"]
+    )
+    lamb = latent_heat_vaporization(convert_CtoK(res_utah.qc_flags["Ta_sonic_adj_C"]))
+    assert res_utah.qc_flags["ET"] == pytest.approx(
+        3600.0 * res_utah.qc_flags["LE"] / lamb
+    )
+
+
+def test_enrich_results_with_means_filters_corrupt_sentinels(spectral_result_stub):
+    from datetime import datetime, timedelta
+
+    import polars as pl
+
+    from TaylorSwift.corrections import enrich_results_with_means
+
+    t0 = datetime(2023, 6, 10, 0, 0)
+    ts = [t0 + timedelta(seconds=i) for i in range(10)]
+    pa = [85.0] * 10
+    pa[3] = 1e31   # float32 corruption
+    pa[7] = -9999.0
+    h2o = [9.5] * 10
+    h2o[2] = -9999.0
+    co2 = [650.0] * 10
+    co2[5] = 99999.0
+    df = pl.DataFrame(
+        {"TIMESTAMP": ts, "PA": pa, "H2O_density": h2o, "CO2_density": co2}
+    )
+    enrich_results_with_means([spectral_result_stub], df, SiteConfig())
+    assert spectral_result_stub.P_mean == pytest.approx(85.0)
+    assert spectral_result_stub.h2o_mean == pytest.approx(9.5)
+    assert spectral_result_stub.co2_mean == pytest.approx(650.0)

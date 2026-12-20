@@ -44,6 +44,14 @@ class TestSiteConfig:
         assert cfg.z0 == 0.05
         assert cfg.z_eff == pytest.approx(4.5)
 
+    def test_elevation_and_max_lag_validation(self):
+        cfg = SiteConfig(elevation=1500.0, max_lag_seconds=0.5)
+        assert cfg.elevation_pressure_kpa == pytest.approx(84.556, abs=0.02)
+        with pytest.raises(ValueError, match="elevation"):
+            SiteConfig(elevation=20000.0)
+        with pytest.raises(ValueError, match="max_lag_seconds"):
+            SiteConfig(max_lag_seconds=-0.1)
+
 
 # ---------------------------------------------------------------------------
 # rotate_wind
@@ -286,3 +294,26 @@ class TestProcessInterval:
         res = process_interval(u, v, w, T, co2, h2o, site_config)
         assert res.cov_wT > 0
         assert res.H > 0
+
+    def test_max_lag_seconds_recovers_delayed_scalar_covariance(self):
+        """A delayed H2O signal should be phase-aligned when max_lag_seconds > 0."""
+        rng = np.random.default_rng(99)
+        n = 4000
+        w = rng.normal(0.0, 0.2, n)
+        u = 4.0 + rng.normal(0.0, 0.3, n)
+        v = rng.normal(0.0, 0.05, n)
+        T = 20.0 + 0.2 * w
+        co2 = np.full(n, 650.0)
+        # Delay H2O by 4 samples (0.2 s at 20 Hz): h2o[t] correlates with w[t - 4]
+        h2o = np.full(n, 8.0)
+        h2o[4:] += 0.5 * w[:-4]
+
+        cfg_nolag = SiteConfig(sampling_freq=20.0, max_lag_seconds=0.0)
+        cfg_lag = SiteConfig(sampling_freq=20.0, max_lag_seconds=0.5)
+
+        res_nolag = process_interval(u, v, w, T, co2, h2o, cfg_nolag)
+        res_lag = process_interval(u, v, w, T, co2, h2o, cfg_lag)
+
+        assert abs(res_nolag.cov_wH2O) < 0.005
+        assert res_lag.cov_wH2O == pytest.approx(0.5 * np.var(w), rel=0.08)
+        assert res_lag.qc_flags["lag_samples_h2o"] == -4
