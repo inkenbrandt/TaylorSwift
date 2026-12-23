@@ -9,7 +9,10 @@ import polars as pl
 import pytest
 
 from TaylorSwift.results import (
+    AMERIFLUX_FLUX_COLUMNS,
     SpectralResult,
+    results_to_ameriflux_dataframe,
+    results_to_ameriflux_file,
     results_to_csv,
     results_to_dataframe,
     results_to_parquet,
@@ -31,6 +34,12 @@ def _make_result(i: int, n_bins: int = 8) -> SpectralResult:
         L=-50.0,
         zL=-0.05,
         H=20.0 + i,
+        sigma_u=0.8,
+        sigma_v=0.5,
+        sigma_w=0.3,
+        sigma_T=0.2,
+        sigma_co2=3.5,
+        sigma_h2o=0.4,
         cov_wT=0.017,
         cov_wu=-0.09,
         cov_wCO2=-0.05,
@@ -60,6 +69,12 @@ class TestResultsToDataframe:
             "L",
             "zL",
             "H",
+            "sigma_u",
+            "sigma_v",
+            "sigma_w",
+            "sigma_T",
+            "sigma_co2",
+            "sigma_h2o",
             "cov_wT",
             "cov_wu",
             "cov_wCO2",
@@ -176,3 +191,186 @@ class TestWriters:
         assert spectra_path.exists()
         spectra = pl.read_parquet(spectra_path)
         assert len(spectra) == 4
+
+
+class TestAmeriFluxExport:
+    def test_exact_column_list_and_order(self):
+        expected_cols = (
+            "TIMESTAMP_START",
+            "TIMESTAMP_END",
+            "CO2",
+            "CO2_SIGMA",
+            "H2O",
+            "H2O_SIGMA",
+            "FC",
+            "FC_SSITC_TEST",
+            "LE",
+            "LE_SSITC_TEST",
+            "ET",
+            "ET_SSITC_TEST",
+            "H",
+            "H_SSITC_TEST",
+            "FETCH_MAX",
+            "FETCH_90",
+            "FETCH_55",
+            "FETCH_40",
+            "WD",
+            "WS",
+            "WS_MAX",
+            "USTAR",
+            "ZL",
+            "TAU",
+            "TAU_SSITC_TEST",
+            "MO_LENGTH",
+            "U",
+            "U_SIGMA",
+            "V",
+            "V_SIGMA",
+            "W",
+            "W_SIGMA",
+            "PA",
+            "TA_1_1_1",
+            "RH_1_1_1",
+            "T_DP_1_1_1",
+            "VPD",
+            "T_SONIC",
+            "T_SONIC_SIGMA",
+            "PBLH",
+            "CO2_sig_strgth_Min",
+            "H2O_sig_strgth_Min",
+        )
+        assert AMERIFLUX_FLUX_COLUMNS == expected_cols
+        empty_df = results_to_ameriflux_dataframe([])
+        assert tuple(empty_df.columns) == expected_cols
+
+    def test_end_to_end_ameriflux_units_and_file_format(self, tmp_path):
+        import pandas as pd
+
+        import TaylorSwift as tswift
+
+        rng = np.random.default_rng(2026)
+        n = 36_000  # 1 hour at 10 Hz
+        t0 = datetime(2026, 2, 25, 10, 0)
+        ts = [t0 + timedelta(milliseconds=100 * i) for i in range(n)]
+        w = rng.normal(0.0, 0.75, n)
+        u = 5.0 + rng.normal(0.0, 1.70, n) - 0.25 * w
+        v = rng.normal(0.0, 1.65, n)
+        t_sonic = 15.4 + 0.12 * w + rng.normal(0.0, 0.50, n)
+        co2_dens = 640.0 - 0.50 * w + rng.normal(0.0, 1.25, n)  # mg m-3 (~431 ppm, FC ~ -2 umol m-2 s-1 after WPL)
+        h2o_dens = 4.65 + 0.04 * w + rng.normal(0.0, 0.13, n)   # g m-3 (~7.6 mmol/mol at 81.7 kPa)
+
+        raw_df = pl.DataFrame(
+            {
+                "TIMESTAMP": ts,
+                "Ux": u,
+                "Uy": v,
+                "Uz": w,
+                "T_SONIC": t_sonic,
+                "CO2_density": co2_dens,
+                "H2O_density": h2o_dens,
+                "PA": np.full(n, 81.67),
+                "TA_1_1_1": np.full(n, 13.91),
+                "RH_1_1_1": np.full(n, 38.68),
+                "CO2_sig_strgth": np.linspace(0.968, 0.99, n),
+                "H2O_sig_strgth": np.linspace(0.953, 0.98, n),
+            }
+        )
+        cfg = tswift.SiteConfig(
+            z_measurement=7.9,
+            z_canopy=2.5,
+            latitude=37.5247,
+            elevation=1870.0,
+            sampling_freq=10.0,
+            averaging_period=60.0,
+        )
+        inst = tswift.InstrumentConfig(model="IRGASON", irga_type="open_path")
+        results = tswift.process_file(raw_df, cfg)
+        results = tswift.enrich_results_with_means(results, raw_df, cfg)
+        results = tswift.apply_spectral_corrections(results, cfg, inst)
+
+        out_file = tmp_path / "Cedar_Mesa_Flux_AmeriFluxFormat.dat"
+        af_df = results_to_ameriflux_file(
+            results, out_file, site_config=cfg, sonic_azimuth=265.0
+        )
+        assert out_file.exists()
+        assert len(af_df) == 1
+
+        # Verify quoted-header single-line format and -9999 compatibility
+        raw_lines = out_file.read_text(encoding="utf-8").splitlines()
+        assert raw_lines[0].startswith('"TIMESTAMP_START","TIMESTAMP_END","CO2","CO2_SIGMA"')
+        assert len(raw_lines) == 2
+
+        parsed = pd.read_csv(out_file, na_values=["-9999", "-9999.0"])
+        row = parsed.iloc[0]
+        assert int(row["TIMESTAMP_START"]) == 202602251000
+        assert int(row["TIMESTAMP_END"]) == 202602251100
+        assert 400.0 < row["CO2"] < 460.0
+        assert 0.5 < row["CO2_SIGMA"] < 1.5
+        assert 6.5 < row["H2O"] < 8.5
+        assert 0.1 < row["H2O_SIGMA"] < 0.4
+        assert -5.0 < row["FC"] < -0.5  # daytime uptake [umol m-2 s-1]
+        assert row["LE"] > 20.0
+        assert row["ET"] > 0.02
+        assert row["H"] > 50.0
+        for flag_col in (
+            "FC_SSITC_TEST",
+            "LE_SSITC_TEST",
+            "ET_SSITC_TEST",
+            "H_SSITC_TEST",
+            "TAU_SSITC_TEST",
+        ):
+            assert 1 <= int(row[flag_col]) <= 9
+        assert row["WD"] == pytest.approx(265.0, abs=5.0)
+        assert row["WS"] > row["U"] > 4.5
+        assert row["WS_MAX"] > row["WS"]
+        assert row["TAU"] > 0.0
+        assert row["ZL"] * row["MO_LENGTH"] == pytest.approx(cfg.z_eff, rel=1e-5)
+        assert row["V"] == 0.0
+        assert row["W"] == 0.0
+        assert row["PA"] == pytest.approx(81.67, rel=1e-4)
+        assert row["TA_1_1_1"] == pytest.approx(13.91, rel=1e-4)
+        assert row["RH_1_1_1"] == pytest.approx(38.68, rel=1e-4)
+        assert 8.0 < row["VPD"] < 14.0  # hPa
+        assert row["FETCH_90"] > row["FETCH_55"] > row["FETCH_40"] > row["FETCH_MAX"] > 0.0
+        assert row["PBLH"] > 1000.0
+        assert row["CO2_sig_strgth_Min"] == pytest.approx(0.968, rel=1e-4)
+        assert row["H2O_sig_strgth_Min"] == pytest.approx(0.953, rel=1e-4)
+
+    def test_missing_co2_kh20_writes_sentinel_9999(self, tmp_path):
+        res = _make_result(0)
+        res.sigma_co2 = np.nan
+        res.co2_mean = np.nan
+        res.h2o_mean = 5.0
+        res.P_mean = 85.0
+        res.qc_flags.update(
+            {
+                "LE": 120.0,
+                "ET": 0.175,
+                "H_true": 150.0,
+                "rn_uw": 0.08,
+                "rn_wT": 0.10,
+                "rn_wH2O": 0.12,
+            }
+        )
+        flux_df = results_to_dataframe([res]).with_columns(
+            pl.lit(227.0).alias("sonic_azimuth_deg"),
+            pl.lit(3.66).alias("z_measurement_m"),
+            pl.lit(0.30).alias("z_canopy_m"),
+            pl.lit(40.1264).alias("latitude_deg"),
+        )
+        out_file = tmp_path / "KH20_Flux_AmeriFluxFormat.dat"
+        af_df = results_to_ameriflux_file(flux_df, out_file)
+        assert af_df["CO2"][0] is None
+        assert af_df["CO2_SIGMA"][0] is None
+        assert af_df["FC"][0] is None
+        assert af_df["FC_SSITC_TEST"][0] is None
+        assert af_df["LE"][0] == pytest.approx(120.0)
+        assert af_df["WD"][0] == pytest.approx((227.0 - 180.0) % 360.0)
+        text = out_file.read_text(encoding="utf-8").splitlines()[1]
+        fields = dict(zip(AMERIFLUX_FLUX_COLUMNS, text.split(","), strict=True))
+        assert fields["CO2"] == "-9999"
+        assert fields["CO2_SIGMA"] == "-9999"
+        assert fields["FC"] == "-9999"
+        assert fields["FC_SSITC_TEST"] == "-9999"
+        assert fields["CO2_sig_strgth_Min"] == "-9999"
+        assert fields["LE"] != "-9999"

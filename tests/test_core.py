@@ -317,3 +317,42 @@ class TestProcessInterval:
         assert abs(res_nolag.cov_wH2O) < 0.005
         assert res_lag.cov_wH2O == pytest.approx(0.5 * np.var(w), rel=0.08)
         assert res_lag.qc_flags["lag_samples_h2o"] == -4
+        # Channel sigma must reflect the unshifted detrended signal, not zero-padded ends.
+        assert res_lag.sigma_h2o == pytest.approx(res_nolag.sigma_h2o, rel=1e-12)
+
+    def test_channel_sigmas_computed_accurately(self, site_config):
+        """Channel standard deviations match detrended fluctuations and satisfy Cauchy-Schwarz."""
+        rng = np.random.default_rng(1234)
+        n = 10000
+        t = np.arange(n, dtype=np.float64)
+        # Already aligned wind (mean v=0, mean w=0) plus known linear trends & stds
+        u_fluc = rng.normal(0.0, 0.80, n)
+        v_fluc = rng.normal(0.0, 0.45, n)
+        w_fluc = rng.normal(0.0, 0.25, n)
+        u_fluc -= u_fluc.mean()
+        v_fluc -= v_fluc.mean()
+        w_fluc -= w_fluc.mean()
+        T_fluc = 0.4 * w_fluc + rng.normal(0.0, 0.30, n)
+        co2_fluc = -2.0 * w_fluc + rng.normal(0.0, 3.50, n)
+        h2o_fluc = 0.6 * w_fluc + rng.normal(0.0, 0.40, n)
+
+        u = 5.0 + u_fluc
+        v = v_fluc
+        w = w_fluc
+        T = 20.0 + 1e-4 * t + T_fluc
+        co2 = 680.0 - 5e-4 * t + co2_fluc
+        h2o = 9.0 + 2e-4 * t + h2o_fluc
+
+        res = process_interval(u, v, w, T, co2, h2o, site_config)
+        assert res.sigma_u == pytest.approx(0.80, rel=0.03)
+        assert res.sigma_v == pytest.approx(0.45, rel=0.03)
+        assert res.sigma_w == pytest.approx(0.25, rel=0.03)
+        assert res.sigma_T == pytest.approx(np.hypot(0.4 * 0.25, 0.30), rel=0.03)
+        assert res.sigma_co2 == pytest.approx(np.hypot(2.0 * 0.25, 3.50), rel=0.03)
+        assert res.sigma_h2o == pytest.approx(np.hypot(0.6 * 0.25, 0.40), rel=0.03)
+
+        # Cauchy-Schwarz: |cov(w, x)| <= sigma_w * sigma_x
+        assert abs(res.cov_wu) <= res.sigma_w * res.sigma_u + 1e-12
+        assert abs(res.cov_wT) <= res.sigma_w * res.sigma_T + 1e-12
+        assert abs(res.cov_wCO2) <= res.sigma_w * res.sigma_co2 + 1e-12
+        assert abs(res.cov_wH2O) <= res.sigma_w * res.sigma_h2o + 1e-12

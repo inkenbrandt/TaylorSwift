@@ -205,7 +205,11 @@ def process_interval(
         "ok" if all(valid_channels.values()) else "partial"
     )
 
-    # --- Double rotation ---------------------------------------------------
+    # --- Horizontal scalar wind speed & double rotation --------------------
+    ws_horiz = np.hypot(u_r, v_r)
+    res.ws_mean = float(ws_horiz.mean())
+    res.ws_max = float(ws_horiz.max())
+
     u, v, w, wind_dir = rotate_wind(u_r, v_r, w_r)
     res.wind_dir = wind_dir
 
@@ -237,7 +241,16 @@ def process_interval(
         detrended = signals
         detrended -= slopes[:, None] * t_idx + intercepts[:, None]
 
-        # Single BLAS dgemv computes all 6 covariances with w_p at once.
+        # Single BLAS dgemv computes all 6 covariances with w_p at once, and
+        # einsum computes all 6 channel variances without allocating a temporary.
+        stds = np.sqrt(np.einsum("ij,ij->i", detrended, detrended) / N)
+        res.sigma_u = float(stds[0])
+        res.sigma_v = float(stds[1])
+        res.sigma_w = float(stds[2])
+        res.sigma_T = float(stds[3])
+        res.sigma_co2 = float(stds[4])
+        res.sigma_h2o = float(stds[5])
+
         w_p = detrended[2]
         covs = (detrended @ w_p) / N
         res.cov_wu = float(covs[0])
@@ -249,6 +262,13 @@ def process_interval(
         res.u_mean = float(np.nanmean(u))
         res.T_mean = float(np.nanmean(Ts))
         detrended = np.array([_detrend_linear(s) for s in signals])
+        stds = np.sqrt(np.nanmean(detrended * detrended, axis=1))
+        res.sigma_u = float(stds[0])
+        res.sigma_v = float(stds[1])
+        res.sigma_w = float(stds[2])
+        res.sigma_T = float(stds[3])
+        res.sigma_co2 = float(stds[4])
+        res.sigma_h2o = float(stds[5])
         u_p, v_p, w_p, T_p, c_p, q_p = detrended
         res.cov_wT = float(np.nanmean(w_p * T_p))
         res.cov_wu = float(np.nanmean(w_p * u_p))
@@ -279,6 +299,33 @@ def process_interval(
 
     T_K = res.T_mean + T_ZERO_C  # approximate potential temperature
     res.ustar = float((res.cov_wu**2 + cov_wv**2) ** 0.25)
+
+    # --- Foken & Wichura (1996) 6-subwindow relative non-stationarity ------
+    # Computed before Hamming windowing modifies `detrended` in-place.
+    n_sub = 6
+    sub_len = N // n_sub
+    if all_finite and sub_len >= 2:
+        sub = detrended[:, : n_sub * sub_len].reshape(6, n_sub, sub_len)
+        sub_means = sub.mean(axis=2)
+        ts_sub = np.arange(sub_len, dtype=np.float64) - 0.5 * (sub_len - 1)
+        ts_sub_var = float(np.dot(ts_sub, ts_sub))
+        sub_slopes = (sub @ ts_sub) / ts_sub_var if ts_sub_var > 0 else np.zeros((6, n_sub))
+        sub_covs = (
+            np.einsum("csj,sj->cs", sub, sub[2]) / sub_len
+            - sub_means * sub_means[2]
+            - sub_slopes * sub_slopes[2] * (ts_sub_var / sub_len)
+        )
+        sub_cov_means = sub_covs.mean(axis=1)
+        for ch_idx, cov_val, rn_key, is_valid in (
+            (0, res.cov_wu, "rn_uw", True),
+            (3, res.cov_wT, "rn_wT", valid_channels["T"]),
+            (4, res.cov_wCO2, "rn_wCO2", valid_channels["co2"]),
+            (5, res.cov_wH2O, "rn_wH2O", valid_channels["h2o"]),
+        ):
+            if is_valid and np.isfinite(cov_val) and abs(cov_val) >= 1e-12:
+                res.qc_flags[rn_key] = float(abs(1.0 - sub_cov_means[ch_idx] / cov_val))
+            else:
+                res.qc_flags[rn_key] = np.nan
 
     if abs(res.cov_wT) > 1e-10 and res.ustar > 0.01:
         res.L = -(res.ustar**3 * T_K) / (K_VON_KARMAN * G0 * res.cov_wT)
@@ -374,13 +421,14 @@ def process_interval(
     res.ogive_wCO2 = _ogive(cosp_wCO2_raw)
     res.ogive_wH2O = _ogive(cosp_wH2O_raw)
 
-    for key, suffix, covariance in (
-        ("T", "wT", "cov_wT"),
-        ("co2", "wCO2", "cov_wCO2"),
-        ("h2o", "wH2O", "cov_wH2O"),
+    for key, suffix, covariance, sigma_attr in (
+        ("T", "wT", "cov_wT", "sigma_T"),
+        ("co2", "wCO2", "cov_wCO2", "sigma_co2"),
+        ("h2o", "wH2O", "cov_wH2O", "sigma_h2o"),
     ):
         if not valid_channels[key]:
             setattr(res, covariance, np.nan)
+            setattr(res, sigma_attr, np.nan)
             for prefix in ("cosp_", "ncosp_", "ogive_"):
                 setattr(res, prefix + suffix, np.full_like(res.freq, np.nan))
     if not valid_channels["T"]:

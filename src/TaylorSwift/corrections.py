@@ -891,6 +891,54 @@ def enrich_results_with_means(
         if "PA" in df.columns
         else None
     )
+    ta_probe_col = (
+        df.select(
+            pl.when(
+                pl.col("TA_1_1_1").cast(pl.Float64, strict=False).is_between(-50.0, 60.0)
+            )
+            .then(pl.col("TA_1_1_1").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("TA_1_1_1")
+        )["TA_1_1_1"]
+        if "TA_1_1_1" in df.columns
+        else None
+    )
+    rh_probe_col = (
+        df.select(
+            pl.when(
+                pl.col("RH_1_1_1").cast(pl.Float64, strict=False).is_between(0.0, 105.0)
+            )
+            .then(pl.col("RH_1_1_1").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("RH_1_1_1")
+        )["RH_1_1_1"]
+        if "RH_1_1_1" in df.columns
+        else None
+    )
+    co2_sig_col = (
+        df.select(
+            pl.when(
+                pl.col("CO2_sig_strgth").cast(pl.Float64, strict=False).is_between(0.0, 2.0)
+            )
+            .then(pl.col("CO2_sig_strgth").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("CO2_sig_strgth")
+        )["CO2_sig_strgth"]
+        if "CO2_sig_strgth" in df.columns
+        else None
+    )
+    h2o_sig_col = (
+        df.select(
+            pl.when(
+                pl.col("H2O_sig_strgth").cast(pl.Float64, strict=False).is_between(0.0, 2.0)
+            )
+            .then(pl.col("H2O_sig_strgth").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("H2O_sig_strgth")
+        )["H2O_sig_strgth"]
+        if "H2O_sig_strgth" in df.columns
+        else None
+    )
 
     valid_results = [
         res for res in results
@@ -925,5 +973,21 @@ def enrich_results_with_means(
             val = pa_col.slice(s_i, length).mean()
             if val is not None:
                 res.P_mean = float(val)
+        if ta_probe_col is not None:
+            val = ta_probe_col.slice(s_i, length).mean()
+            if val is not None:
+                res.qc_flags["ta_probe_mean"] = float(val)
+        if rh_probe_col is not None:
+            val = rh_probe_col.slice(s_i, length).mean()
+            if val is not None:
+                res.qc_flags["rh_probe_mean"] = float(val)
+        if co2_sig_col is not None:
+            val = co2_sig_col.slice(s_i, length).min()
+            if val is not None:
+                res.qc_flags["co2_sig_strgth_min"] = float(val)
+        if h2o_sig_col is not None:
+            val = h2o_sig_col.slice(s_i, length).min()
+            if val is not None:
+                res.qc_flags["h2o_sig_strgth_min"] = float(val)
 
     return results

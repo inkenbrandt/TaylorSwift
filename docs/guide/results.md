@@ -13,8 +13,9 @@ print(table.head())
 ```
 
 Holds the scalar statistics — `u_mean`, `wind_dir`, `T_mean`, `ustar`, `L`,
-`zL`, `H`, the raw covariances, the mean densities — bracketed by
-`timestamp_start` and `timestamp_end`.
+`zL`, `H`, channel standard deviations (`sigma_u`, `sigma_v`, `sigma_w`,
+`sigma_T`, `sigma_co2`, `sigma_h2o`), the raw covariances, and the mean
+densities — bracketed by `timestamp_start` and `timestamp_end`.
 
 With `include_qc=True` (the default) every **scalar** entry of `qc_flags`
 becomes a column too: QC flags, correction factors (`cf_*`), corrected
@@ -56,6 +57,25 @@ print(f"wrote {len(table)} intervals")
 Prefer Parquet for anything large or long-lived — it preserves dtypes
 (including the datetime columns and the boolean flags, which CSV flattens to
 strings) and is far smaller.
+
+## AmeriFlux format export
+
+To write a Campbell EasyFlux-compatible `Flux_AmeriFluxFormat` file containing
+the 42 flux-relevant AmeriFlux variables (`TIMESTAMP_START`, `TIMESTAMP_END`,
+`CO2`, `CO2_SIGMA`, `H2O`, `H2O_SIGMA`, `FC`, `LE`, `ET`, `H`, `*_SSITC_TEST`
+1–9 quality flags, `FETCH_*`, `WD`, `WS`, `WS_MAX`, `USTAR`, `ZL`, `TAU`,
+`MO_LENGTH`, `U`, `U_SIGMA`, `V`, `V_SIGMA`, `W`, `W_SIGMA`, `PA`, `TA_1_1_1`,
+`RH_1_1_1`, `T_DP_1_1_1`, `VPD`, `T_SONIC`, `T_SONIC_SIGMA`, `PBLH`,
+`CO2_sig_strgth_Min`, `H2O_sig_strgth_Min`) with `-9999` missing-value sentinels:
+
+```python
+af_df = tswift.results_to_ameriflux_file(
+    results,
+    "Flux_AmeriFluxFormat.dat",
+    site_config=config,
+    sonic_azimuth=265.0,
+)
+```
 
 ## Getting to pandas
 

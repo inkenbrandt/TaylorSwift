@@ -73,14 +73,14 @@ def test_nonfinite_samples_are_filled(channel, value):
 
 
 @pytest.mark.parametrize(
-    "channel,suffix,cov",
+    "channel,suffix,cov,sigma_attr",
     [
-        (3, "wT", "cov_wT"),
-        (4, "wCO2", "cov_wCO2"),
-        (5, "wH2O", "cov_wH2O"),
+        (3, "wT", "cov_wT", "sigma_T"),
+        (4, "wCO2", "cov_wCO2", "sigma_co2"),
+        (5, "wH2O", "cov_wH2O", "sigma_h2o"),
     ],
 )
-def test_all_missing_scalar_is_explicit(channel, suffix, cov):
+def test_all_missing_scalar_is_explicit(channel, suffix, cov, sigma_attr):
     arrays = signals()
     arrays[channel][:] = np.nan
     result = process_interval(*arrays, SiteConfig())
@@ -88,6 +88,9 @@ def test_all_missing_scalar_is_explicit(channel, suffix, cov):
     assert result.qc_flags[f"{key}_status"] == "insufficient_finite_data"
     assert result.qc_flags["interval_status"] == "partial"
     assert np.isnan(getattr(result, cov))
+    assert np.isnan(getattr(result, sigma_attr))
+    assert np.isfinite(result.sigma_u)
+    assert np.isfinite(result.sigma_w)
     assert result.freq.size > 0
     for name in _SPECTRA_FIELDS:
         assert getattr(result, name).shape == result.freq.shape
@@ -99,6 +102,7 @@ def test_all_missing_scalar_is_explicit(channel, suffix, cov):
         assert np.isnan(result.spec_T).all()
     exported = results_to_dataframe([result])
     assert exported[f"{key}_status"][0] == "insufficient_finite_data"
+    assert np.isnan(exported[sigma_attr][0])
 
 
 @pytest.mark.parametrize("channel", [0, 4])

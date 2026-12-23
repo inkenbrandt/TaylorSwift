@@ -20,7 +20,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import polars as pl
 
-from examples.TaylorSwift_Pipeline.station_registry import (
+_PIPELINE_DIR = Path(__file__).resolve().parent
+if str(_PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_PIPELINE_DIR))
+
+from station_registry import (  # noqa: E402
     DATA_DOWNLOADS_ROOT,
     LUMPED_ROOT,
     list_stations,
@@ -47,6 +51,11 @@ CANONICAL_FLOAT_COLS = (
     "PA",
     "CO2_sig_strgth",
     "H2O_sig_strgth",
+    "volt_KH20",
+    "diag_kh20",
+    "amb_press",
+    "RH_1_1_1",
+    "FW",
 )
 
 
@@ -82,14 +91,6 @@ def _scan_file_weeks(
             ts_expr = pl.col("TIMESTAMP").cast(pl.Datetime("us"))
             valid_mask = ts_expr.is_not_null() & ts_expr.is_between(min_ts, max_ts)
 
-            summary = (
-                lf.select(
-                    valid_mask.not_().sum().alias("n_bad"),
-                    ts_expr.filter(valid_mask).dt.iso_year().alias("iy"),
-                    ts_expr.filter(valid_mask).dt.week().alias("iw"),
-                )
-            )
-            # Compute n_bad and distinct (iso_year, iso_week) cleanly in two tiny expressions
             n_bad = (
                 lf.select(valid_mask.not_().sum().alias("n_bad"))
                 .collect()["n_bad"][0]
@@ -158,7 +159,7 @@ def lump_station(
     out_dir = output_root / station_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Use station install date minus 30 days as lower bound if known, else MIN_VALID_TS
+    # Use station install date minus 1 year as lower bound if known, else MIN_VALID_TS
     min_ts = MIN_VALID_TS
     if meta.install_date is not None:
         candidate = datetime(max(2018, meta.install_date.year - 1), 1, 1)
@@ -278,6 +279,12 @@ def lump_station(
         )
 
     manifest_path = out_dir / "manifest.csv"
+    if overwrite:
+        valid_names = {row["filename"] for row in manifest_rows}
+        for existing_pq in out_dir.glob(f"{station_name}_*_W*.parquet"):
+            if existing_pq.name not in valid_names:
+                existing_pq.unlink()
+                print(f"  [cleanup] removed stale orphan weekly file {existing_pq.name}")
     if manifest_rows:
         with manifest_path.open("w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(manifest_rows[0].keys()))

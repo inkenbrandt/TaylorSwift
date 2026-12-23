@@ -40,8 +40,11 @@ from .pipelines import run_kh20 as run_kh20
 from .plotting import plot_cospectra as plot_cospectra
 from .plotting import plot_ogive as plot_ogive
 from .plotting import plot_spectra as plot_spectra
+from .results import AMERIFLUX_FLUX_COLUMNS as AMERIFLUX_FLUX_COLUMNS
 from .results import FluxResult as FluxResult
 from .results import SpectralResult as SpectralResult
+from .results import results_to_ameriflux_dataframe as results_to_ameriflux_dataframe
+from .results import results_to_ameriflux_file as results_to_ameriflux_file
 from .results import results_to_csv as results_to_csv
 from .results import results_to_dataframe as results_to_dataframe
 from .results import results_to_parquet as results_to_parquet

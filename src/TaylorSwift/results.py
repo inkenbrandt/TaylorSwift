@@ -26,9 +26,18 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
+from ._ameriflux import (
+    AMERIFLUX_FLUX_COLUMNS,
+    results_to_ameriflux_dataframe,
+    results_to_ameriflux_file,
+)
+
 __all__ = [
+    "AMERIFLUX_FLUX_COLUMNS",
     "FluxResult",
     "SpectralResult",
+    "results_to_ameriflux_dataframe",
+    "results_to_ameriflux_file",
     "results_to_dataframe",
     "spectra_to_dataframe",
     "results_to_csv",
@@ -74,6 +83,10 @@ class SpectralResult:
         End of the averaging interval.
     u_mean
         Mean streamwise wind [m/s].
+    ws_mean
+        Mean horizontal scalar wind speed [m/s].
+    ws_max
+        Maximum instantaneous horizontal wind speed [m/s].
     wind_dir
         Horizontal wind direction [degrees relative to sonic x-axis].
     T_mean
@@ -86,6 +99,18 @@ class SpectralResult:
         Stability parameter z/L (dimensionless).
     H
         Sensible heat flux [W/m²].
+    sigma_u
+        Standard deviation of detrended streamwise wind [m/s].
+    sigma_v
+        Standard deviation of detrended crosswind [m/s].
+    sigma_w
+        Standard deviation of detrended vertical wind [m/s].
+    sigma_T
+        Standard deviation of detrended sonic temperature [°C].
+    sigma_co2
+        Standard deviation of detrended CO₂ density [mg m⁻³].
+    sigma_h2o
+        Standard deviation of detrended H₂O density [g m⁻³].
     cov_wT
         Raw covariance of vertical wind and temperature.
     cov_wu
@@ -145,12 +170,22 @@ class SpectralResult:
 
     # Mean meteorological quantities
     u_mean: float = np.nan
+    ws_mean: float = np.nan
+    ws_max: float = np.nan
     wind_dir: float = np.nan
     T_mean: float = np.nan
     ustar: float = np.nan
     L: float = np.nan
     zL: float = np.nan
     H: float = np.nan
+
+    # Channel standard deviations (detrended fluctuations)
+    sigma_u: float = np.nan
+    sigma_v: float = np.nan
+    sigma_w: float = np.nan
+    sigma_T: float = np.nan
+    sigma_co2: float = np.nan
+    sigma_h2o: float = np.nan
 
     # Raw covariances
     cov_wT: float = np.nan
@@ -204,12 +239,20 @@ class SpectralResult:
 # ---------------------------------------------------------------------------
 _SCALAR_FIELDS: tuple[str, ...] = (
     "u_mean",
+    "ws_mean",
+    "ws_max",
     "wind_dir",
     "T_mean",
     "ustar",
     "L",
     "zL",
     "H",
+    "sigma_u",
+    "sigma_v",
+    "sigma_w",
+    "sigma_T",
+    "sigma_co2",
+    "sigma_h2o",
     "cov_wT",
     "cov_wu",
     "cov_wCO2",

@@ -137,6 +137,10 @@ Each `SpectralResult` carries the derived scalars:
 | `L` | Monin-Obukhov length | m |
 | `zL` | Stability parameter $z/L$ | — |
 | `H` | Sensible heat flux | W m⁻² |
+| `sigma_u`, `sigma_v`, `sigma_w` | Standard deviations of rotated, detrended wind components | m s⁻¹ |
+| `sigma_T` | Standard deviation of detrended sonic temperature | °C |
+| `sigma_co2` | Standard deviation of detrended $\text{CO}_2$ density | mg m⁻³ |
+| `sigma_h2o` | Standard deviation of detrended $\text{H}_2\text{O}$ density | g m⁻³ |
 | `cov_wT`, `cov_wu`, `cov_wCO2`, `cov_wH2O` | Raw covariances | — |
 
 $z/L$ is the stability coordinate: negative is unstable (convective), near zero

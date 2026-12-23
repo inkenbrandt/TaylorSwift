@@ -2,8 +2,8 @@
 
 Combines:
   - Station folder -> AmeriFlux site_id + high-frequency Eddy *_Time_Series directories
-  - J:\\FLUX\\database\\config\\<site_id>.ini (coordinates, site_name, igbp)
-  - J:\\FLUX\\database\\dynamic_station_data_202610180955.csv (IRGASON heights, canopy height,
+  - D:\\FLUX\\database\\config\\<site_id>.ini (coordinates, site_name, igbp)
+  - D:\\FLUX\\database\\dynamic_station_data_202610180955.csv (IRGASON heights, canopy height,
     install dates, sonic azimuths, latitude/longitude)
 """
 
@@ -43,11 +43,13 @@ class StationMeta:
     install_date: datetime | None = None
     z_measurement_default: float = 3.0
     z_canopy_default: float = 0.3
+    sonic_azimuth_default: float = 0.0
     irgason_heights: list[HeightRecord] = field(default_factory=list)
+    sonic_azimuths: list[HeightRecord] = field(default_factory=list)
     daily_canopy_heights: dict[str, float] = field(default_factory=dict)
 
     def get_z_measurement(self, timestamp: datetime | None = None) -> float:
-        """Return active IRGASON measurement height [m] for a timestamp."""
+        """Return active IRGASON/sonic measurement height [m] for a timestamp."""
         if not self.irgason_heights:
             return self.z_measurement_default
         if timestamp is None:
@@ -72,8 +74,26 @@ class StationMeta:
                 return self.daily_canopy_heights[key]
         return self.z_canopy_default
 
+    def get_sonic_azimuth(self, timestamp: datetime | None = None) -> float:
+        """Return active sonic azimuth [degrees clockwise from North] for a timestamp."""
+        if not self.sonic_azimuths:
+            return self.sonic_azimuth_default
+        if timestamp is None:
+            return self.sonic_azimuths[-1].value
+        dated = [r for r in self.sonic_azimuths if r.active_date is not None]
+        if not dated:
+            return self.sonic_azimuths[0].value
+        dated.sort(key=lambda r: r.active_date)
+        chosen = dated[0].value
+        for rec in dated:
+            if rec.active_date <= timestamp:
+                chosen = rec.value
+            else:
+                break
+        return chosen
 
-# Mapping of station directory name under J:\UGS_Flux\Data_Downloads to
+
+# Mapping of station directory name under DATA_DOWNLOADS_ROOT to
 # (AmeriFlux site_id, list of high-frequency Eddy *_Time_Series subdirectories).
 # Met-only logger folders (e.g., 45027_Time_Series, 21028_Time_Series) are excluded.
 STATION_EDDY_DIRS: dict[str, tuple[str, list[str]]] = {
@@ -85,10 +105,7 @@ STATION_EDDY_DIRS: dict[str, tuple[str, list[str]]] = {
     "Cedar_Mesa": ("US-CdM", ["21313_Time_Series", "TOA5_21313_Time_Series"]),
     "Desert_View_Myton": ("US-UTV", ["21311_Time_Series"]),
     "Dugout_Ranch": ("US-UTD", ["21314_Time_Series"]),
-    "Escalante": (
-        "US-UTE",
-        ["21021_Time_Series", "21314_Time_Series", "TOA5_21314_Time_Series"],
-    ),
+    "Escalante": ("US-UTE", ["21021_Time_Series"]),
     "Green_River": ("US-UTG", ["25415_Time_Series"]),
     "Juab": (
         "US-UTN",
@@ -191,9 +208,10 @@ def load_station_metadata(
             if elev is not None:
                 meta.elevation = elev
 
-    # 2. Read dynamic_station_data CSV for IRGASON height, canopy height, install date
+    # 2. Read dynamic_station_data CSV for IRGASON height, sonic azimuth, canopy height, install date
     if dynamic_csv.exists():
         irga_records: list[HeightRecord] = []
+        azimuth_records: list[HeightRecord] = []
         canopy_vals: list[float] = []
         dates: list[datetime] = []
         with dynamic_csv.open("r", encoding="utf-8-sig", newline="") as fh:
@@ -208,6 +226,8 @@ def load_station_metadata(
                     dates.append(dt)
                 if var == "irgason" and val is not None:
                     irga_records.append(HeightRecord(active_date=dt, value=val))
+                elif var == "sonic_azimuth" and val is not None:
+                    azimuth_records.append(HeightRecord(active_date=dt, value=val % 360.0))
                 elif var == "height_canopy" and val is not None:
                     canopy_vals.append(val)
                 elif var == "latitude" and val is not None and meta.latitude == 0.0:
@@ -223,6 +243,10 @@ def load_station_metadata(
             irga_records.sort(key=lambda r: r.active_date or datetime.min)
             meta.irgason_heights = irga_records
             meta.z_measurement_default = irga_records[0].value
+        if azimuth_records:
+            azimuth_records.sort(key=lambda r: r.active_date or datetime.min)
+            meta.sonic_azimuths = azimuth_records
+            meta.sonic_azimuth_default = azimuth_records[0].value
         if canopy_vals:
             meta.z_canopy_default = canopy_vals[0]
 

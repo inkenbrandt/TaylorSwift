@@ -27,8 +27,11 @@ _EXPORTS = {
     "process_file": (".core", "process_file"),
     "SiteConfig": (".config", "SiteConfig"),
     # Results and tabular export
+    "AMERIFLUX_FLUX_COLUMNS": (".results", "AMERIFLUX_FLUX_COLUMNS"),
     "SpectralResult": (".results", "SpectralResult"),
     "FluxResult": (".results", "FluxResult"),
+    "results_to_ameriflux_dataframe": (".results", "results_to_ameriflux_dataframe"),
+    "results_to_ameriflux_file": (".results", "results_to_ameriflux_file"),
     "results_to_dataframe": (".results", "results_to_dataframe"),
     "spectra_to_dataframe": (".results", "spectra_to_dataframe"),
     "results_to_csv": (".results", "results_to_csv"),
